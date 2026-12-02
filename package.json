@@ -75,10 +75,16 @@
     "typescript": "^7.0.2"
   },
   "overrides": {
-    "tar": "7.5.22",
+    "tar": "^8.0.5",
     "sanitize-html": "2.18.2",
     "minimatch": {
       "brace-expansion": "^5.0.12"
+    },
+    "app-builder-lib": {
+      "minimatch": "^11.0.10"
+    },
+    "@electron/universal": {
+      "minimatch": "^11.0.10"
     },
     "katex": "^0.18.2",
     "@jupyter/builder": {
