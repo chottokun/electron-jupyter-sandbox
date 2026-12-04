@@ -280,3 +280,10 @@ candidate (2), no env var and no ancestor luck.
 - AppImage: `--appimage-extract` confirms the same layout
   (`usr/lib/ejs-tauri-spike/jupyterlite`, 445 MB); the AppImage binary itself
   was not separately driven (deb binary was the test subject).
+
+## Phase 3 addendum — Windows package (GitHub Actions)
+
+- Workflow .github/workflows/tauri-windows.yml (commit 3bbf60a) builds the full chain on windows-latest: npm ci, build:ext + build:jupyter, Rust stable, Tauri NSIS bundle. Branch spike/tauri-shell pushed for CI; no PR, no merge.
+- Run 47442971181: SUCCESS in 10m33s, first attempt. Artifact ejs-tauri-windows (361,827,780 bytes zip) contains ejs-tauri-spike_0.1.0_x64-setup.exe (344.98 MiB).
+- Windows runtime behavior is NOT verified by CI (build only). First-launch, import, Japanese rendering, and export completion are on the manual Windows test checklist.
+- Linux Phase 3 totals: deb 357.68 MiB, AppImage 436.10 MiB (JupyterLite 446 MB bundled); standalone verification all proven (see Phase 3 section).
