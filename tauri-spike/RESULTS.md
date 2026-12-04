@@ -65,3 +65,46 @@ A direct PUT/GET roundtrip was also verified during development.
 Native menus, import/export dialogs, `window.ElectronApp` IPC bridge
 (5-line init-script stub only), policy.json network filter, single-instance,
 auto-update, packaging (no bundle produced; binary run from target/).
+
+## Follow-up checks (2026-12-05)
+
+### Check 1: COEP require-corp on system WebKitGTK 2.52.6
+Server header mode made switchable via env `EJS_COEP=require-corp` (default
+stays `credentialless`). Measured with `scripts/check_coep.py`
+(python3-gi WebKit2 4.1, Xvfb, console capture injected at document start),
+serving the same JupyterLite build through the spike Rust server:
+- Lab boots to dock panel: YES (~5 s)
+- `crossOriginIsolated`: **true** (was false under credentialless)
+- `typeof SharedArrayBuffer`: **undefined** (unchanged); `typeof Atomics`: object
+- Raw Pyodide in-page: `PYODIDE_OK sum=2 python=3.14.2`
+- Console: exactly 1 log line, a benign warning ("Disabling terminals plugin
+  because they are not available on the server"); zero load failures
+Verdict: require-corp recovers the crossOriginIsolated flag on this
+WebKitGTK without breaking the all-local app, but does NOT restore
+SharedArrayBuffer — WebKitGTK 2.52.6 does not expose SAB even when isolated.
+Threaded Pyodide remains unavailable on this stack regardless of COEP mode;
+single-threaded operation is unaffected. The SAB caveat therefore cannot be
+fixed by headers alone; it is a WebKitGTK platform property.
+
+### Check 2: Notebook UI operation inside the real Tauri window — PROVEN
+Method: real Tauri binary under Xvfb, driven with xdotool (extracted .deb,
+no sudo); screen reading via screenshots + tesseract OCR (extracted .debs).
+The WebKit remote inspector HTTP server did NOT come up in the release
+build (WEBKIT_INSPECTOR_HTTP_SERVER set, port 9222 not listening).
+X root-window screenshots froze at the initial frame (WebKit compositing),
+so verification is by server log + the saved notebook on disk:
+- Double-clicked welcome.ipynb in the file browser (server log:
+  GET /api/contents/welcome.ipynb, POST checkpoints 201)
+- Selected the empty code cell, typed `print(40 + 2)`, Shift+Enter, Ctrl+S
+- Saved welcome.ipynb on disk (via the app Contents API) then contained:
+  source `print(40 + 2)`, execution_count 2, outputs
+  [{stream stdout, "42\n"}], plus the new empty cell from Shift+Enter
+Verdict: code typed into the Tauri window was executed by the Pyodide
+kernel inside its WebView and persisted through the bridge. The previous
+run's unproven item is now directly proven.
+
+### Port / IndexedDB note
+`bind_server()` tries ports 58888..=58988 in order and only falls back to an
+ephemeral port if all 100 are taken. In practice the origin is stable at
+http://127.0.0.1:58888 across restarts, so the IndexedDB workspace-reset
+risk is limited to the case where that whole range is occupied.

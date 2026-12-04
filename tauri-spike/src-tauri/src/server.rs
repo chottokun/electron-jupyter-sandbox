@@ -81,10 +81,16 @@ fn add_static_headers<R: std::io::Read>(mut resp: Response<R>, port: u16) -> Res
     let csp = format!(
         "default-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: data: http://127.0.0.1:{port}; worker-src 'self' blob:; connect-src 'self' blob: data: http://127.0.0.1:{port} ws://127.0.0.1:*;"
     );
+    // Check-only override: EJS_COEP=require-corp switches the embedder policy
+    // (default remains credentialless, as shipped in the spike).
+    let coep = match std::env::var("EJS_COEP").as_deref() {
+        Ok("require-corp") => "require-corp",
+        _ => "credentialless",
+    };
     let headers = [
         ("Content-Security-Policy", csp.as_str()),
         ("Cross-Origin-Opener-Policy", "same-origin"),
-        ("Cross-Origin-Embedder-Policy", "credentialless"),
+        ("Cross-Origin-Embedder-Policy", coep),
         ("Cross-Origin-Resource-Policy", "cross-origin"),
         ("Cache-Control", "no-cache"),
     ];
