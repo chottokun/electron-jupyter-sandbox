@@ -108,3 +108,110 @@ run's unproven item is now directly proven.
 ephemeral port if all 100 are taken. In practice the origin is stable at
 http://127.0.0.1:58888 across restarts, so the IndexedDB workspace-reset
 risk is limited to the case where that whole range is occupied.
+
+---
+
+# Phase 2 — ElectronApp shim, native menu/dialogs, network policy, single instance, packaging (2026-12-05)
+
+Design: `PHASE2_DESIGN.md` (surface enumerated from `src/preload.js`, `src/main.js`,
+`src/menu.js`, `packages/host-drive-extension/src/index.ts`; reviewed pre-implementation).
+Commits: f25f60b (shim+menu+single-instance+navigation), this entry (packaging+docs).
+
+## 1. window.ElectronApp IPC shim — BUILT, core path PROVEN in the real Tauri window
+Surface (complete; nothing else in the repo consumes it):
+`openFile`, `saveFile`, `onFileImported`, `onRequestExportData`, `completeExportFile`, `isElectron`.
+Implementation: `src-tauri/src/shim.js` injected via `initialization_script`; backed by Rust
+commands in `src-tauri/src/bridge.rs` (`ejs_open_file`, `ejs_save_file`,
+`ejs_complete_export_file`) using the dialog plugin callback API bridged by oneshot
+channels (no `blocking_*` calls anywhere — they deadlock on the GTK main thread).
+Tauri 2 specifics that matter: `app.withGlobalTauri=true`, and the capability must carry
+`remote.urls: ["http://127.0.0.1:*/*"]` or IPC/events are denied for the external origin.
+Shim sets `isElectron:false, isTauri:true` (truthful; the only consumer, host-drive,
+feature-checks the functions only). Unsubscribe returns a synchronous teardown function
+wrapping the async `listen()` promise, and callbacks receive the unwrapped payload,
+exactly like the Electron preload.
+Security fix vs Electron: `completeExportFile` only writes to absolute paths previously
+chosen in the Rust save dialog (allowlist in `BridgeState.pending_export_targets`,
+single-use). Electron accepted any renderer-supplied path.
+
+Evidence (real Tauri window under Xvfb, driven by xdotool):
+- Import flow E2E: native menu Import (Ctrl+O accelerator also works) -> GTK open dialog
+  -> selected /tmp/import_src.ipynb -> file copied into `<dataDir>/notebooks/` ->
+  `app:file-imported` emitted -> host-drive extension (unmodified) opened it:
+  server log shows `GET /api/contents/import_src.ipynb` + checkpoint POST 201.
+  This proves menu, Rust dialog, copy/dedupe, event emission, shim `listen`, and the
+  unmodified frontend extension together.
+- Export flow PARTIAL: menu Export (Ctrl+Shift+S) opens the GTK save dialog with the
+  correct title (ノートブックのエクスポート先を選択); completing the save dialog could not be
+  driven in this headless Xvfb setup (dialog window sits withdrawn/behind the main
+  window; X focus/raise attempts failed). The remaining links (emit
+  `app:request-export-data`, host-drive `completeExportFile` invoke, allowlisted write)
+  are code-reviewed but NOT independently proven in-window. The unauthorized-target
+  rejection is likewise code-level only (the planned in-cell test could not be driven
+  because WebView mouse input does not reach the page in this environment — see below).
+- `openFile`/`saveFile` commands: compiled and dialog-backed; no in-repo caller exists,
+  and they were not exercised in-window.
+
+UI-driving caveat (environment, not app): in this Xvfb/no-window-manager setup, mouse
+clicks reach native GTK menus/dialogs but not the WebView page, and root-window
+screenshots can lag the live WebView. Keyboard input reaches the page only when a
+notebook editor already holds focus. In-window cell-level tests therefore remain
+unproven here and should be re-run on a desktop session.
+
+## 2. Native menu / dialogs — BUILT
+`src-tauri/src/menu.rs` mirrors `src/menu.js`: File (open notebooks folder, Import
+Ctrl+O, Export Ctrl+Shift+S, Quit), Edit (predefined), View (reload, fullscreen
+toggle), Library (reload-with-settings, 3 presets, 11 local-wheel + 6 Pyodide
+checkboxes persisted to config.json with menu rebuild + reload prompt), Settings
+(open folders, change data dir with restart prompt, overrides/settings openers,
+disabled STRICT network item), Help (log file/folder, About). Folder opening uses
+spawned `xdg-open`. Dialogs are the plugin callback API throughout.
+Gaps vs Electron menu: zoom items omitted; window-bounds persistence not implemented
+(recorded, not claimed).
+
+## 3. Network blocking / policy.json — BUILT with recorded mapping decision
+`src/policy.json` is `{configurable:false}` = STRICT in `src/policy.js` (network toggle
+forbidden, external network always denied). Tauri mapping (decision): hard-enforce
+STRICT — (a) server CSP is the strict variant (verified by curl: `connect-src self
+blob: data: http://127.0.0.1:58888 ws://127.0.0.1:*`, no `*`); (b)
+`WebviewWindowBuilder.on_navigation` allows only http://127.0.0.1:<bound port> and
+about:blank, and `on_new_window` always Deny; (c) no network toggle in the menu
+(disabled STRICT item shown). Basis: WebKitGTK has no Electron `webRequest`
+equivalent; navigation control + CSP is the closest layered equivalent. Residual gap
+(recorded, not claimed equivalent): subresource channels not covered by CSP and
+non-navigation loads are outside `on_navigation`; proof of the navigation rule is
+code-level (in-window external navigation could not be driven, see caveat above).
+
+## 4. Single instance / shutdown — BUILT, NOT PROVEN headless
+`tauri-plugin-single-instance` registered as the first plugin; its callback focuses
+the existing window. In this environment a second launch coexisted for >=12 s instead
+of exiting (no D-Bus session under Xvfb/SSH for the plugin to arbitrate with) — so
+single-instance behavior is unverified here and must be re-checked on a desktop
+session. Shutdown: the HTTP server lives on in-process threads, so process exit ends
+it; after killing the app, port 58888 was confirmed closed (no orphan listener).
+
+## 5. Packaging — BUILT (shell only)
+`cargo tauri build` (@tauri-apps/cli 2 via npm, no sudo):
+- deb: `target/release/bundle/deb/ejs-tauri-spike_0.1.0_amd64.deb` (5.15 MiB)
+- AppImage: `target/release/bundle/appimage/ejs-tauri-spike_0.1.0_amd64.AppImage` (86.19 MiB)
+Caveat: bundles contain the shell binary only. The 446 MB JupyterLite payload is NOT
+bundled (binary resolves it via `EJS_JUPYTERLITE_DIR` / ancestor search), so an
+installed bundle cannot find JupyterLite as-is. Production packaging must add
+`jupyterlite/` as bundle resources (est. total ~460-530 MB) and adjust path
+resolution to the resource dir.
+
+## 6. Auto-update — design memo only
+Use `tauri-plugin-updater` with signed artifacts (minisign keypair held outside the
+repo), a static JSON manifest on the release host, and update checks gated by the
+STRICT policy: with `configurable:false`, external network is denied in-app, so
+updater endpoints would be unreachable by design. Options: (1) ship without
+in-app update under STRICT (distribute new bundles manually) — recommended default,
+consistent with the offline guarantee; (2) a CONFIGURABLE build may enable the
+updater with the update host allowlisted in CSP/navigation. No code written.
+
+## Regression
+Contents API scripted regression against the Phase 2 binary (server-only mode):
+18/18 PASS — PUT create/overwrite, GET text+notebook, POST newUntitled, copy_from=501,
+PATCH rename, checkpoints create/list/restore/delete, DELETE, deleted=404, traversal
+blocked. JupyterLab boot in the real window and federated extensions loading were
+re-confirmed by server logs during the import test.
