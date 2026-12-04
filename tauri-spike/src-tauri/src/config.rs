@@ -103,10 +103,35 @@ fn non_empty_env(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn is_valid_jupyterlite_dir(dir: &Path) -> bool {
+    dir.join("lab").join("index.html").is_file() && dir.join("jupyter-lite.json").is_file()
+}
+
+fn bundled_jupyterlite_candidates(exe_dir: &Path) -> Vec<PathBuf> {
+    let mut candidates = vec![exe_dir.join("jupyterlite")];
+    if let Some(parent) = exe_dir.parent() {
+        candidates.push(
+            parent
+                .join("lib")
+                .join("ejs-tauri-spike")
+                .join("jupyterlite"),
+        );
+        candidates.push(
+            parent
+                .join("share")
+                .join("ejs-tauri-spike")
+                .join("jupyterlite"),
+        );
+        candidates.push(parent.join("Resources").join("jupyterlite"));
+        candidates.push(parent.join("resources").join("jupyterlite"));
+    }
+    candidates
+}
+
 fn find_jupyterlite_in_ancestors(start: &Path) -> Option<PathBuf> {
     for dir in start.ancestors() {
         let candidate = dir.join("jupyterlite");
-        if candidate.join("lab/index.html").is_file() {
+        if is_valid_jupyterlite_dir(&candidate) {
             return Some(candidate);
         }
     }
@@ -117,18 +142,31 @@ fn resolve_jupyterlite_dir() -> Result<PathBuf, String> {
     let dir = if let Some(env_dir) = non_empty_env("EJS_JUPYTERLITE_DIR") {
         env_dir
     } else {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+
+        let from_bundled = exe_dir.as_deref().and_then(|dir| {
+            bundled_jupyterlite_candidates(dir)
+                .into_iter()
+                .find(|candidate| is_valid_jupyterlite_dir(candidate))
+        });
         let from_cwd = std::env::current_dir()
             .ok()
             .and_then(|p| find_jupyterlite_in_ancestors(&p));
-        let from_exe = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().and_then(find_jupyterlite_in_ancestors));
-        from_cwd.or(from_exe).ok_or_else(|| {
-            "could not locate jupyterlite directory (set EJS_JUPYTERLITE_DIR)".to_string()
-        })?
+        let from_exe_ancestors = exe_dir
+            .as_deref()
+            .and_then(find_jupyterlite_in_ancestors);
+
+        from_bundled
+            .or(from_cwd)
+            .or(from_exe_ancestors)
+            .ok_or_else(|| {
+                "could not locate jupyterlite directory (set EJS_JUPYTERLITE_DIR)".to_string()
+            })?
     };
 
-    if !dir.join("lab/index.html").is_file() {
+    if !dir.join("lab").join("index.html").is_file() {
         return Err(format!(
             "missing '<jupyterlite_dir>/lab/index.html' under '{}'",
             dir.display()
@@ -141,6 +179,7 @@ fn resolve_jupyterlite_dir() -> Result<PathBuf, String> {
         ));
     }
 
+    eprintln!("resolved jupyterlite_dir: {}", dir.display());
     Ok(dir)
 }
 

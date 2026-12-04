@@ -215,3 +215,68 @@ Contents API scripted regression against the Phase 2 binary (server-only mode):
 PATCH rename, checkpoints create/list/restore/delete, DELETE, deleted=404, traversal
 blocked. JupyterLab boot in the real window and federated extensions loading were
 re-confirmed by server logs during the import test.
+
+---
+
+# Phase 3 — Production packaging: bundled JupyterLite, standalone-verified (2026-12-05)
+
+Supersedes the Phase 2 section 5 caveat: bundles now contain the full payload
+and run standalone with no env vars and no repository tree nearby.
+
+## Build
+- JupyterLite rebuilt fresh in this worktree (`npm ci`, `npm run build:ext`,
+  `npm run build:jupyter`): 446 MB tree, `jupyterlite/lab/index.html` present.
+- `bundle.resources` in `tauri.conf.json` maps `../../jupyterlite` to
+  `jupyterlite`, so both bundles carry the payload next to the binary layout:
+  `usr/lib/ejs-tauri-spike/jupyterlite` (deb and AppImage alike, 445 MB
+  extracted).
+- Bundles (`cargo tauri build`, @tauri-apps/cli 2 via npm):
+  - deb: `ejs-tauri-spike_0.1.0_amd64.deb` — 375,050,708 bytes (357.68 MiB)
+  - AppImage: `ejs-tauri-spike_0.1.0_amd64.AppImage` — 457,288,184 bytes
+    (436.10 MiB)
+
+## Resource-path resolution (`src-tauri/src/config.rs`)
+Priority order in `resolve_jupyterlite_dir`:
+1. `EJS_JUPYTERLITE_DIR` (unchanged, strict validation errors kept).
+2. Bundled-resource candidates derived from `current_exe` (new;
+   `bundled_jupyterlite_candidates` + `is_valid_jupyterlite_dir` helper
+   requiring both `lab/index.html` and `jupyter-lite.json`):
+   `exe_dir/jupyterlite`, `exe_dir/../lib/ejs-tauri-spike/jupyterlite`,
+   `exe_dir/../share/ejs-tauri-spike/jupyterlite`,
+   `exe_dir/../Resources/jupyterlite`, `exe_dir/../resources/jupyterlite`.
+3. Existing ancestor search (cwd first, then exe ancestors) as fallback.
+PathBuf joins only (cross-platform). The resolved dir is logged with
+`eprintln!`. Dev / server-only modes keep working via (1) and (3).
+
+## Standalone verification
+Method: deb extracted with `dpkg -x` into a clean /tmp directory; binary run
+from there with `EJS_JUPYTERLITE_DIR` unset and cwd outside any repo tree,
+under Xvfb. Startup log: `resolved jupyterlite_dir:
+<extract>/usr/lib/ejs-tauri-spike/jupyterlite` — the bundled tree, found via
+candidate (2), no env var and no ancestor luck.
+- (a) Server + Lab from the bundled tree: PROVEN. `/lab/index.html` 200,
+  `/lab/jupyter-lite.json` 200, `/lab/favicon.ico` 200 (318,886 bytes),
+  `/build/1.a8fa7b2.js` 200, `/bootstrap.js` 200; `welcome.ipynb` seeded in
+  the fresh data dir.
+- (b) Kernel execution: PROVEN, in the packaged window itself. Real packaged
+  binary under Xvfb, driven with xdotool: opened welcome.ipynb (server log:
+  GET + checkpoint POST 201), typed `print(40 + 2)` into the code cell,
+  Shift+Enter, Ctrl+S. The saved welcome.ipynb on disk then contained source
+  `print(40 + 2)`, execution_count 2, outputs [{stream stdout, "42\n"}].
+  Cross-check via the system WebKitGTK probe against the packaged server
+  (server-only mode): B1 lab boots (dock panel), B2
+  `PYODIDE_OK sum=2 python=3.14.2`, verdict PASS (a pyodide-test.html test
+  fixture was added to the extracted tree only, not to the bundle).
+- (c) Contents API regression against the packaged server: 18/18 PASS
+  (PUT create/overwrite, GET text+notebook, POST newUntitled, copy_from=501,
+  PATCH rename, checkpoints create/list/restore/delete, DELETE,
+  deleted=404, traversal blocked with 403, root listing contains
+  welcome.ipynb).
+- (d) Import: PROVEN. Ctrl+O in the packaged window opened the native GTK
+  file dialog; selecting /tmp/import_src.ipynb copied it into
+  `<dataDir>/notebooks/` (277 bytes) and the unmodified host-drive extension
+  opened it: server log shows GET /api/contents/import_src.ipynb +
+  checkpoint POST 201.
+- AppImage: `--appimage-extract` confirms the same layout
+  (`usr/lib/ejs-tauri-spike/jupyterlite`, 445 MB); the AppImage binary itself
+  was not separately driven (deb binary was the test subject).
