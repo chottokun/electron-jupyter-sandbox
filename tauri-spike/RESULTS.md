@@ -308,3 +308,30 @@ Design: PHASE5_DESIGN.md (Neon Medium). Implementation: Hydrogen Medium, supervi
 - Regressions: scripts/e2e_webkit.py full run SUCCESS (preload import, MEMFS->host sync, AI copy button, disk persistence); Contents API curl regression 14/14 PASS (root listing, PUT/GET, POST new, PATCH rename via {path}, checkpoints create/list/restore/delete, copy_from=501, missing=404, traversal blocked, DELETE). One script-side correction during the run: rename uses the {path} field, matching contents.rs PatchRequest.
 - portable/README.txt now documents the log location and rotation.
 - Environment note: the Playwright WPE MiniBrowser library set under ~/.cache/ms-playwright (symlinks into /tmp/pwlibs/root) had dangled after a reboot cleared /tmp; restored by re-downloading the dependency debs (libbacktrace0, libevent-2.1-7t64, libavif16 and its tree) into /tmp/pwlibs/root. This is test tooling only, not app code.
+
+### Phase 5 addendum — network isolation verification (steer 2026-12-05)
+
+Script: `tauri-spike/scripts/check_network_block.py` (Playwright WebKit,
+server-only analog). Result: ALL PASS.
+
+- CSP header measured on /lab/index.html: connect-src is limited to
+  `self`, blob:, data:, the local app origin and ws://127.0.0.1:* —
+  no external origin, no wildcard, no https: scheme source.
+- Page-context fetch to https://example.com failed, and the browser
+  console attributes the refusal to CSP verbatim: "Refused to connect to
+  https://example.com/ because it does not appear in the connect-src
+  directive of the Content Security Policy." A fetch to a LAN address
+  with CORS fully open (so only CSP can block) was refused the same way,
+  while a same-origin fetch succeeded — CSP enforcement is isolated as
+  the blocking mechanism, not just header presence.
+- In-kernel pyodide pyfetch to https://example.com returned no data
+  within 60 s (mode: pending-no-response in this WebKit analog; it never
+  produced an HTTP status). On the Windows WebView2 shell the expected
+  surface is an exception; the portable README documents both outcomes
+  as blocked.
+- NOT provable in the analog: top-level navigation / new-window
+  blocking. That lives in the Tauri shell (on_navigation allows only
+  the local server origin and about:blank; on_new_window is Deny) and
+  is code-reviewed only here. The portable README gained a
+  "network isolation check" section so the Windows retest can confirm
+  it (pyfetch exception + external links do not navigate away).
