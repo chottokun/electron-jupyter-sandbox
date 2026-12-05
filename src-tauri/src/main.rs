@@ -36,10 +36,9 @@ fn main() {
         }
     }
     log_stderr_info!("resolved jupyterlite_dir: {}", paths.jupyterlite_dir.display());
-    let app_cfg = config::load_config(&paths);
 
     if std::env::var("EJS_SERVER_ONLY").as_deref() == Ok("1") {
-        let (port, handle) = server::start(paths, app_cfg).expect("failed to start HTTP server");
+        let (port, handle) = server::start(paths).expect("failed to start HTTP server");
         log_info!("EJS_SERVER_URL=http://127.0.0.1:{port}");
         handle.join().expect("server thread panicked");
         return;
@@ -68,7 +67,7 @@ fn main() {
             bridge::ejs_complete_export_file,
         ])
         .setup(move |app| {
-            let (port, _handle) = server::start(paths, app_cfg)
+            let (port, _handle) = server::start(paths)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
             let url = format!("http://127.0.0.1:{port}/lab/index.html");
             log_info!("EJS_SERVER_URL=http://127.0.0.1:{port}");

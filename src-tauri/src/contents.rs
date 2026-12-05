@@ -4,7 +4,6 @@ use chrono::{DateTime, Utc};
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use tiny_http::{Header, Method, Request, Response, StatusCode};
@@ -609,8 +608,17 @@ fn handle_post(
         }
     };
 
-    if req.copy_from.is_some() {
-        return error_response(501, "copy_from is not implemented in spike");
+    if let Some(ref copy_from) = req.copy_from {
+        if copy_from.trim().is_empty() {
+            return error_response(400, "copy_from must not be empty");
+        }
+        return match perform_copy_from(canonical_root, target_dir, copy_from) {
+            Ok(copied_path) => match build_model(canonical_root, &copied_path, false) {
+                Ok(model) => json_response(201, &model),
+                Err((code, msg)) => error_response(code, &msg),
+            },
+            Err((code, msg)) => error_response(code, &msg),
+        };
     }
 
     if !target_dir.exists() {
@@ -759,5 +767,225 @@ fn handle_delete(
     match res {
         Ok(()) => empty_response(204),
         Err(e) => error_response(500, &format!("Failed to delete: {e}")),
+    }
+}
+
+fn split_stem_and_ext(file_name: &str) -> (&str, &str) {
+    match file_name.rfind('.') {
+        Some(idx) if idx > 0 => (&file_name[..idx], &file_name[idx..]),
+        _ => (file_name, ""),
+    }
+}
+
+fn next_copy_path(dest_dir: &Path, src_path: &Path) -> PathBuf {
+    let file_name = src_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Untitled");
+    let (stem, ext) = split_stem_and_ext(file_name);
+
+    let first = dest_dir.join(format!("{stem}-Copy{ext}"));
+    if !first.exists() {
+        return first;
+    }
+    let mut counter = 2usize;
+    loop {
+        let candidate = dest_dir.join(format!("{stem}-Copy{counter}{ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+        counter += 1;
+    }
+}
+
+fn copy_entry_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(src)
+        .map_err(|e| format!("Failed to inspect '{}': {e}", src.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("Cannot copy symlink '{}'", src.display()));
+    }
+    if meta.is_dir() {
+        fs::create_dir_all(dst)
+            .map_err(|e| format!("Failed to create directory '{}': {e}", dst.display()))?;
+        let entries = fs::read_dir(src)
+            .map_err(|e| format!("Failed to read directory '{}': {e}", src.display()))?;
+        for entry_res in entries {
+            let entry = entry_res
+                .map_err(|e| format!("Failed to read entry in '{}': {e}", src.display()))?;
+            copy_entry_recursive(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else {
+        fs::copy(src, dst).map_err(|e| {
+            format!(
+                "Failed to copy '{}' to '{}': {e}",
+                src.display(),
+                dst.display()
+            )
+        })?;
+        Ok(())
+    }
+}
+
+fn perform_copy_from(
+    canonical_root: &Path,
+    target_dir: &Path,
+    copy_from_rel: &str,
+) -> Result<PathBuf, (u16, String)> {
+    let from_path = resolve_safe_path(canonical_root, copy_from_rel)
+        .map_err(|code| (code, "Forbidden copy_from path".to_string()))?;
+    if !from_path.exists() {
+        return Err((404, "copy_from source not found".to_string()));
+    }
+    if from_path == canonical_root {
+        return Err((403, "Cannot copy root directory".to_string()));
+    }
+
+    let dest_path = if target_dir == canonical_root {
+        let parent = from_path
+            .parent()
+            .ok_or_else(|| (400, "Invalid source path".to_string()))?;
+        next_copy_path(parent, &from_path)
+    } else if target_dir.is_dir() {
+        if from_path.is_dir() && target_dir.starts_with(&from_path) {
+            return Err((400, "Cannot copy directory into itself".to_string()));
+        }
+        if from_path.parent() == Some(target_dir) {
+            next_copy_path(target_dir, &from_path)
+        } else {
+            let fname = from_path
+                .file_name()
+                .ok_or_else(|| (400, "Invalid source file name".to_string()))?;
+            target_dir.join(fname)
+        }
+    } else if target_dir.exists() {
+        return Err((400, "Target is not a directory".to_string()));
+    } else {
+        let parent_exists = target_dir.parent().map_or(false, |p| p.is_dir());
+        if !parent_exists {
+            return Err((404, "Directory not found".to_string()));
+        }
+        target_dir.to_path_buf()
+    };
+
+    if from_path.is_dir() && dest_path.starts_with(&from_path) {
+        return Err((400, "Cannot copy directory into itself".to_string()));
+    }
+
+    copy_entry_recursive(&from_path, &dest_path).map_err(|e| (500, e))?;
+    Ok(dest_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let pid = std::process::id();
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("ejs-contents-test-{label}-{pid}-{ts}-{seq}"))
+    }
+
+    #[test]
+    fn copy_from_to_root_creates_dash_copy_and_increments() {
+        let root = unique_temp_dir("copy-root");
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let canonical_root = fs::canonicalize(&root).unwrap();
+
+        fs::write(sub.join("hello.ipynb"), "nb-body").unwrap();
+        fs::write(sub.join("README"), "readme-body").unwrap();
+
+        let first = perform_copy_from(&canonical_root, &canonical_root, "sub/hello.ipynb").unwrap();
+        assert_eq!(first, canonical_root.join("sub").join("hello-Copy.ipynb"));
+        assert_eq!(fs::read_to_string(&first).unwrap(), "nb-body");
+
+        let second =
+            perform_copy_from(&canonical_root, &canonical_root, "sub/hello.ipynb").unwrap();
+        assert_eq!(second, canonical_root.join("sub").join("hello-Copy2.ipynb"));
+
+        let readme_copy =
+            perform_copy_from(&canonical_root, &canonical_root, "sub/README").unwrap();
+        assert_eq!(readme_copy, canonical_root.join("sub").join("README-Copy"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_from_within_same_subdir_creates_dash_copy() {
+        let root = unique_temp_dir("copy-same-dir");
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let canonical_root = fs::canonicalize(&root).unwrap();
+        let canonical_sub = fs::canonicalize(&sub).unwrap();
+
+        fs::write(sub.join("note.txt"), "hello").unwrap();
+
+        let copied = perform_copy_from(&canonical_root, &canonical_sub, "sub/note.txt").unwrap();
+        assert_eq!(copied, canonical_sub.join("note-Copy.txt"));
+        assert_eq!(fs::read_to_string(&copied).unwrap(), "hello");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_from_to_other_directory_copies_file_and_directory_recursively() {
+        let root = unique_temp_dir("copy-other-dir");
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dest");
+        fs::create_dir_all(src_dir.join("nested")).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        let canonical_root = fs::canonicalize(&root).unwrap();
+        let canonical_dst = fs::canonicalize(&dst_dir).unwrap();
+
+        fs::write(src_dir.join("a.txt"), "alpha").unwrap();
+        fs::write(src_dir.join("nested").join("b.txt"), "beta").unwrap();
+
+        let copied_file =
+            perform_copy_from(&canonical_root, &canonical_dst, "src/a.txt").unwrap();
+        assert_eq!(copied_file, canonical_dst.join("a.txt"));
+        assert_eq!(fs::read_to_string(&copied_file).unwrap(), "alpha");
+
+        let copied_dir =
+            perform_copy_from(&canonical_root, &canonical_dst, "src/nested").unwrap();
+        assert_eq!(copied_dir, canonical_dst.join("nested"));
+        assert_eq!(
+            fs::read_to_string(copied_dir.join("b.txt")).unwrap(),
+            "beta"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_from_rejects_traversal_and_missing_and_self_into_self() {
+        let root = unique_temp_dir("copy-errors");
+        let folder = root.join("folder");
+        let inner = folder.join("inner");
+        fs::create_dir_all(&inner).unwrap();
+        let canonical_root = fs::canonicalize(&root).unwrap();
+        let canonical_inner = fs::canonicalize(&inner).unwrap();
+
+        let (code, _) =
+            perform_copy_from(&canonical_root, &canonical_root, "../outside.txt").unwrap_err();
+        assert_eq!(code, 403);
+
+        let (code, _) =
+            perform_copy_from(&canonical_root, &canonical_root, "missing.ipynb").unwrap_err();
+        assert_eq!(code, 404);
+
+        let (code, _) =
+            perform_copy_from(&canonical_root, &canonical_inner, "folder").unwrap_err();
+        assert_eq!(code, 400);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

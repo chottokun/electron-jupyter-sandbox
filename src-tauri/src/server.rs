@@ -1,4 +1,4 @@
-use crate::config::{categorize_packages, AppConfig, RuntimePaths};
+use crate::config::{categorize_packages, load_config, RuntimePaths};
 use crate::contents;
 use serde_json::{Map, Value};
 use std::fs::{self, File};
@@ -10,8 +10,6 @@ use tiny_http::{Header, Request, Response, Server, StatusCode};
 struct ServerState {
     paths: RuntimePaths,
     port: u16,
-    pyodide_pkgs: Vec<String>,
-    piplite_pkgs: Vec<String>,
 }
 
 fn bind_server() -> Result<(Server, u16), String> {
@@ -32,16 +30,10 @@ fn bind_server() -> Result<(Server, u16), String> {
     Ok((srv, port))
 }
 
-pub fn start(paths: RuntimePaths, app_cfg: AppConfig) -> Result<(u16, JoinHandle<()>), String> {
+pub fn start(paths: RuntimePaths) -> Result<(u16, JoinHandle<()>), String> {
     let (server, port) = bind_server()?;
-    let (pyodide_pkgs, piplite_pkgs) = categorize_packages(&paths, &app_cfg);
 
-    let state = Arc::new(ServerState {
-        paths,
-        port,
-        pyodide_pkgs,
-        piplite_pkgs,
-    });
+    let state = Arc::new(ServerState { paths, port });
     let server = Arc::new(server);
 
     let supervisor = thread::spawn(move || {
@@ -151,6 +143,32 @@ fn build_merged_kernel_settings(
     Value::Object(merged)
 }
 
+fn build_jupyter_lite_json_body(raw: &str, paths: &RuntimePaths) -> Result<String, String> {
+    let mut root: Value =
+        serde_json::from_str(raw).map_err(|e| format!("Invalid jupyter-lite.json: {e}"))?;
+
+    if !root.is_object() {
+        root = Value::Object(Map::new());
+    }
+    let root_obj = root.as_object_mut().expect("verified object");
+    let config_data = ensure_object_field(root_obj, "jupyter-config-data");
+
+    // Reload config.json on every request so preset/package changes take effect without restart.
+    let app_cfg = load_config(paths);
+    let (pyodide_pkgs, piplite_pkgs) = categorize_packages(paths, &app_cfg);
+
+    let plugin_id = "@jupyterlite/pyodide-kernel-extension:kernel";
+    let merged_kernel_settings =
+        build_merged_kernel_settings(config_data, plugin_id, &pyodide_pkgs, &piplite_pkgs);
+
+    ensure_object_field(config_data, "settingsOverrides")
+        .insert(plugin_id.to_string(), merged_kernel_settings.clone());
+    ensure_object_field(config_data, "litePluginSettings")
+        .insert(plugin_id.to_string(), merged_kernel_settings);
+
+    Ok(serde_json::to_string(&root).unwrap_or_else(|_| "{}".to_string()))
+}
+
 fn handle_jupyter_lite_json(request: Request, state: &ServerState, json_path: &Path) -> u16 {
     let raw = match fs::read_to_string(json_path) {
         Ok(s) => s,
@@ -162,36 +180,15 @@ fn handle_jupyter_lite_json(request: Request, state: &ServerState, json_path: &P
         }
     };
 
-    let mut root: Value = match serde_json::from_str(&raw) {
-        Ok(v) => v,
-        Err(e) => {
-            let resp = Response::from_string(format!("Invalid jupyter-lite.json: {e}"))
-                .with_status_code(StatusCode(500));
+    let body = match build_jupyter_lite_json_body(&raw, &state.paths) {
+        Ok(b) => b,
+        Err(msg) => {
+            let resp = Response::from_string(msg).with_status_code(StatusCode(500));
             let _ = request.respond(resp);
             return 500;
         }
     };
 
-    if !root.is_object() {
-        root = Value::Object(Map::new());
-    }
-    let root_obj = root.as_object_mut().expect("verified object");
-    let config_data = ensure_object_field(root_obj, "jupyter-config-data");
-
-    let plugin_id = "@jupyterlite/pyodide-kernel-extension:kernel";
-    let merged_kernel_settings = build_merged_kernel_settings(
-        config_data,
-        plugin_id,
-        &state.pyodide_pkgs,
-        &state.piplite_pkgs,
-    );
-
-    ensure_object_field(config_data, "settingsOverrides")
-        .insert(plugin_id.to_string(), merged_kernel_settings.clone());
-    ensure_object_field(config_data, "litePluginSettings")
-        .insert(plugin_id.to_string(), merged_kernel_settings);
-
-    let body = serde_json::to_string(&root).unwrap_or_else(|_| "{}".to_string());
     let mut resp = Response::from_string(body).with_status_code(StatusCode(200));
     if let Ok(h) = Header::from_bytes("Content-Type", "application/json; charset=utf-8") {
         resp.add_header(h);
@@ -270,4 +267,100 @@ fn handle_static(request: Request, state: &ServerState, raw_path: &str) -> u16 {
     let resp = add_static_headers(resp, state.port);
     let _ = request.respond(resp);
     200
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DataDirSource;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let pid = std::process::id();
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("ejs-server-test-{label}-{pid}-{ts}-{seq}"))
+    }
+
+    use std::path::PathBuf;
+
+    #[test]
+    fn jupyter_lite_json_reloads_config_dynamically_and_preserves_other_plugins() {
+        let base = unique_temp_dir("dynamic-reload");
+        let jl_dir = base.join("jupyterlite");
+        let data_dir = base.join("data");
+        let nb_dir = data_dir.join("notebooks");
+        fs::create_dir_all(&jl_dir).unwrap();
+        fs::create_dir_all(&nb_dir).unwrap();
+
+        let paths = RuntimePaths {
+            jupyterlite_dir: jl_dir,
+            data_dir: data_dir.clone(),
+            notebooks_dir: nb_dir,
+            data_dir_source: DataDirSource::EnvVar,
+            migration_report: None,
+            startup_warnings: Vec::new(),
+        };
+
+        let base_json = serde_json::json!({
+            "jupyter-config-data": {
+                "settingsOverrides": {
+                    "@jupyterlite/pyodide-kernel-extension:kernel": {
+                        "customFlag": true
+                    },
+                    "@jupyterlab/apputils-extension:themes": {
+                        "theme": "JupyterLab Light"
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        // First request: no config.json -> DEFAULT_PRELOAD_PACKAGES
+        let out1: Value =
+            serde_json::from_str(&build_jupyter_lite_json_body(&base_json, &paths).unwrap())
+                .unwrap();
+        let overrides1 = &out1["jupyter-config-data"]["settingsOverrides"];
+        assert_eq!(
+            overrides1["@jupyterlab/apputils-extension:themes"]["theme"],
+            "JupyterLab Light"
+        );
+        assert_eq!(
+            overrides1["@jupyterlite/pyodide-kernel-extension:kernel"]["customFlag"],
+            true
+        );
+        let py_pkgs1 = overrides1["@jupyterlite/pyodide-kernel-extension:kernel"]
+            ["loadPyodideOptions"]["packages"]
+            .as_array()
+            .unwrap();
+        assert!(py_pkgs1.iter().any(|v| v == "pandas"));
+
+        // Update config.json dynamically -> should reflect on next request without restart
+        fs::write(
+            data_dir.join("config.json"),
+            r#"{"preloadPackages": ["scipy", "seaborn"]}"#,
+        )
+        .unwrap();
+        let out2: Value =
+            serde_json::from_str(&build_jupyter_lite_json_body(&base_json, &paths).unwrap())
+                .unwrap();
+        let kernel2 =
+            &out2["jupyter-config-data"]["settingsOverrides"]
+                ["@jupyterlite/pyodide-kernel-extension:kernel"];
+        assert_eq!(kernel2["loadPyodideOptions"]["packages"], serde_json::json!(["scipy"]));
+        assert_eq!(kernel2["piplitePreloadPackages"], serde_json::json!(["seaborn"]));
+        assert_eq!(
+            out2["jupyter-config-data"]["settingsOverrides"]
+                ["@jupyterlab/apputils-extension:themes"]["theme"],
+            "JupyterLab Light"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
