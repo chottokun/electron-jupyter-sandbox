@@ -2,12 +2,18 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+
+pub const APP_DATA_DIR_NAME: &str = "JupyterSandbox";
+const LEGACY_SPIKE_DIR_NAME: &str = "ejs-tauri-spike";
+const LEGACY_ELECTRON_USER_DATA_NAME: &str = "electron-jupyter-sandbox";
 
 pub const DEFAULT_PRELOAD_PACKAGES: &[&str] = &[
     "japanize-noto-sans-jp",
     "matplotlib",
+    "pandas",
+    "numpy",
     "openpyxl",
 ];
 
@@ -18,41 +24,28 @@ const STATIC_LOCAL_WHEELS: &[&str] = &[
     "python-docx",
 ];
 
-const WELCOME_NOTEBOOK_JSON: &str = r##"{
-  "cells": [
-    {
-      "cell_type": "markdown",
-      "id": "welcome-md",
-      "metadata": {},
-      "source": [
-        "# Welcome to JupyterLite (Tauri Spike)\n",
-        "\n",
-        "This is the Tauri spike shell."
-      ]
-    },
-    {
-      "cell_type": "code",
-      "execution_count": null,
-      "id": "welcome-code",
-      "metadata": {},
-      "outputs": [],
-      "source": []
-    }
-  ],
-  "metadata": {
-    "kernelspec": {
-      "display_name": "Python (Pyodide)",
-      "language": "python",
-      "name": "python"
-    },
-    "language_info": {
-      "name": "python"
-    }
-  },
-  "nbformat": 4,
-  "nbformat_minor": 5
-}
-"##;
+pub const SEED_NOTEBOOKS: &[(&str, &str)] = &[
+    (
+        "welcome.ipynb",
+        include_str!("../templates/notebooks/welcome.ipynb"),
+    ),
+    (
+        "01_basic_python.ipynb",
+        include_str!("../templates/notebooks/01_basic_python.ipynb"),
+    ),
+    (
+        "02_japanese_graph.ipynb",
+        include_str!("../templates/notebooks/02_japanese_graph.ipynb"),
+    ),
+    (
+        "03_pandas_and_csv.ipynb",
+        include_str!("../templates/notebooks/03_pandas_and_csv.ipynb"),
+    ),
+    (
+        "04_file_read_write.ipynb",
+        include_str!("../templates/notebooks/04_file_read_write.ipynb"),
+    ),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataDirSource {
@@ -129,23 +122,35 @@ impl RuntimePaths {
         let mut startup_warnings = Vec::new();
 
         let env_data_dir = non_empty_env("EJS_DATA_DIR");
-        let bootstrap_data_dir = if let Some(settings_path) = bootstrap_settings_path() {
-            let (dir, warn) = read_bootstrap_data_dir(&settings_path);
-            if let Some(w) = warn {
-                startup_warnings.push(w);
+        let primary_bootstrap = bootstrap_settings_path();
+        let legacy_bootstrap = legacy_spike_bootstrap_settings_path();
+        let (bootstrap_data_dir, promoted_from_legacy_bootstrap, bootstrap_warnings) =
+            read_bootstrap_data_dir_with_legacy(
+                primary_bootstrap.as_deref(),
+                legacy_bootstrap.as_deref(),
+            );
+        startup_warnings.extend(bootstrap_warnings);
+        if promoted_from_legacy_bootstrap {
+            if let Some(ref dir) = bootstrap_data_dir {
+                if let Err(e) = save_bootstrap_data_dir(dir) {
+                    startup_warnings.push(format!(
+                        "failed to promote legacy bootstrap settings '{}' to '{}': {e}",
+                        dir.display(),
+                        primary_bootstrap
+                            .as_deref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "<unknown>".to_string())
+                    ));
+                }
             }
-            dir
-        } else {
-            None
-        };
+        }
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(Path::to_path_buf));
-        let legacy_default = legacy_default_data_dir().ok();
-        let legacy_config_data_dir = legacy_default
-            .as_deref()
-            .and_then(read_legacy_config_data_dir);
+        let legacy_config_candidates = legacy_config_redirect_candidates();
+        let legacy_config_data_dir = resolve_legacy_config_data_dir(&legacy_config_candidates);
         let documents_default = documents_default_data_dir();
+        let local_default = local_data_dir_for(APP_DATA_DIR_NAME).ok();
 
         let inputs = DataDirInputs {
             env_data_dir,
@@ -153,7 +158,7 @@ impl RuntimePaths {
             exe_dir,
             legacy_config_data_dir,
             documents_default,
-            legacy_default: legacy_default.clone(),
+            legacy_default: local_default,
         };
 
         let resolved = resolve_data_dir_from_inputs(&inputs)?;
@@ -168,22 +173,19 @@ impl RuntimePaths {
         }
 
         let migration_report = if resolved.source == DataDirSource::DocumentsDefault {
-            if let Some(ref old_dir) = inputs.legacy_default {
-                let report = migrate_legacy_data_dir(old_dir, &resolved.path);
-                if let Some(ref r) = report {
-                    eprintln!(
-                        "[migration] copied {} files ({} skipped, {} errors) from '{}' to '{}'",
-                        r.copied_files,
-                        r.skipped_existing,
-                        r.errors.len(),
-                        r.source_dir.display(),
-                        r.target_dir.display()
-                    );
-                }
-                report
-            } else {
-                None
+            let candidates = legacy_migration_candidates();
+            let report = migrate_first_legacy_data_dir(&candidates, &resolved.path);
+            if let Some(ref r) = report {
+                eprintln!(
+                    "[migration] copied {} files ({} skipped, {} errors) from '{}' to '{}'",
+                    r.copied_files,
+                    r.skipped_existing,
+                    r.errors.len(),
+                    r.source_dir.display(),
+                    r.target_dir.display()
+                );
             }
+            report
         } else {
             None
         };
@@ -197,15 +199,7 @@ impl RuntimePaths {
             )
         })?;
 
-        let welcome_path = notebooks_dir.join("welcome.ipynb");
-        if !welcome_path.exists() {
-            fs::write(&welcome_path, WELCOME_NOTEBOOK_JSON).map_err(|e| {
-                format!(
-                    "failed to seed welcome notebook '{}': {e}",
-                    welcome_path.display()
-                )
-            })?;
-        }
+        seed_initial_notebooks(&notebooks_dir)?;
 
         Ok(Self {
             jupyterlite_dir,
@@ -216,6 +210,27 @@ impl RuntimePaths {
             startup_warnings,
         })
     }
+}
+
+fn seed_initial_notebooks(notebooks_dir: &Path) -> Result<(), String> {
+    for (filename, content) in SEED_NOTEBOOKS {
+        let dest = notebooks_dir.join(filename);
+        match fs::OpenOptions::new().write(true).create_new(true).open(&dest) {
+            Ok(mut f) => {
+                f.write_all(content.as_bytes()).map_err(|e| {
+                    format!("failed to write seed notebook '{}': {e}", dest.display())
+                })?;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(format!(
+                    "failed to seed notebook '{}': {e}",
+                    dest.display()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn non_empty_env(name: &str) -> Option<PathBuf> {
@@ -230,19 +245,10 @@ fn is_valid_jupyterlite_dir(dir: &Path) -> bool {
 
 fn bundled_jupyterlite_candidates(exe_dir: &Path) -> Vec<PathBuf> {
     let mut candidates = vec![exe_dir.join("jupyterlite")];
+    let pkg_name = env!("CARGO_PKG_NAME");
     if let Some(parent) = exe_dir.parent() {
-        candidates.push(
-            parent
-                .join("lib")
-                .join("ejs-tauri-spike")
-                .join("jupyterlite"),
-        );
-        candidates.push(
-            parent
-                .join("share")
-                .join("ejs-tauri-spike")
-                .join("jupyterlite"),
-        );
+        candidates.push(parent.join("lib").join(pkg_name).join("jupyterlite"));
+        candidates.push(parent.join("share").join(pkg_name).join("jupyterlite"));
         candidates.push(parent.join("Resources").join("jupyterlite"));
         candidates.push(parent.join("resources").join("jupyterlite"));
     }
@@ -303,55 +309,94 @@ fn resolve_jupyterlite_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn legacy_default_data_dir() -> Result<PathBuf, String> {
+fn local_data_dir_for(app_name: &str) -> Result<PathBuf, String> {
     #[cfg(windows)]
     {
         if let Some(local_app_data) = non_empty_env("LOCALAPPDATA") {
-            return Ok(local_app_data.join("ejs-tauri-spike").join("data"));
+            return Ok(local_app_data.join(app_name).join("data"));
         }
         let user_profile = non_empty_env("USERPROFILE")
             .ok_or_else(|| "neither LOCALAPPDATA nor USERPROFILE is set".to_string())?;
         Ok(user_profile
             .join("AppData")
             .join("Local")
-            .join("ejs-tauri-spike")
+            .join(app_name)
             .join("data"))
     }
     #[cfg(not(windows))]
     {
         if let Some(xdg) = non_empty_env("XDG_DATA_HOME") {
-            return Ok(xdg.join("ejs-tauri-spike").join("data"));
+            return Ok(xdg.join(app_name).join("data"));
         }
         let home = non_empty_env("HOME")
             .ok_or_else(|| "neither XDG_DATA_HOME nor HOME is set".to_string())?;
-        Ok(home
-            .join(".local")
-            .join("share")
-            .join("ejs-tauri-spike")
-            .join("data"))
+        Ok(home.join(".local").join("share").join(app_name).join("data"))
     }
 }
 
-fn documents_default_data_dir() -> Option<PathBuf> {
-    dirs::document_dir()
-        .or_else(|| dirs::home_dir().map(|h| h.join("Documents")))
-        .map(|d| d.join("ejs-tauri-spike"))
-}
-
-pub fn bootstrap_settings_path() -> Option<PathBuf> {
+fn config_base_dir() -> Option<PathBuf> {
     if let Some(dir) = dirs::config_dir() {
-        return Some(dir.join("ejs-tauri-spike").join("settings.json"));
+        return Some(dir);
     }
     #[cfg(windows)]
     {
-        non_empty_env("APPDATA").map(|d| d.join("ejs-tauri-spike").join("settings.json"))
+        non_empty_env("APPDATA")
     }
     #[cfg(not(windows))]
     {
         non_empty_env("XDG_CONFIG_HOME")
             .or_else(|| non_empty_env("HOME").map(|h| h.join(".config")))
-            .map(|d| d.join("ejs-tauri-spike").join("settings.json"))
     }
+}
+
+fn documents_dir_for(app_name: &str) -> Option<PathBuf> {
+    dirs::document_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("Documents")))
+        .map(|d| d.join(app_name))
+}
+
+fn documents_default_data_dir() -> Option<PathBuf> {
+    documents_dir_for(APP_DATA_DIR_NAME)
+}
+
+fn electron_user_data_dir() -> Option<PathBuf> {
+    config_base_dir().map(|d| d.join(LEGACY_ELECTRON_USER_DATA_NAME))
+}
+
+fn legacy_config_redirect_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(d) = documents_dir_for(LEGACY_SPIKE_DIR_NAME) {
+        candidates.push(d);
+    }
+    if let Ok(d) = local_data_dir_for(LEGACY_SPIKE_DIR_NAME) {
+        candidates.push(d);
+    }
+    if let Some(d) = electron_user_data_dir() {
+        candidates.push(d);
+    }
+    candidates
+}
+
+fn legacy_migration_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(d) = documents_dir_for(LEGACY_SPIKE_DIR_NAME) {
+        candidates.push(d);
+    }
+    if let Ok(d) = local_data_dir_for(LEGACY_SPIKE_DIR_NAME) {
+        candidates.push(d);
+    }
+    if let Some(d) = electron_user_data_dir() {
+        candidates.push(d.join("data"));
+    }
+    candidates
+}
+
+pub fn bootstrap_settings_path() -> Option<PathBuf> {
+    config_base_dir().map(|d| d.join(APP_DATA_DIR_NAME).join("settings.json"))
+}
+
+fn legacy_spike_bootstrap_settings_path() -> Option<PathBuf> {
+    config_base_dir().map(|d| d.join(LEGACY_SPIKE_DIR_NAME).join("settings.json"))
 }
 
 pub fn save_bootstrap_data_dir(new_dir: &Path) -> std::io::Result<PathBuf> {
@@ -361,6 +406,11 @@ pub fn save_bootstrap_data_dir(new_dir: &Path) -> std::io::Result<PathBuf> {
             "could not determine bootstrap settings path",
         )
     })?;
+    save_bootstrap_data_dir_to(&settings_path, new_dir)?;
+    Ok(settings_path)
+}
+
+fn save_bootstrap_data_dir_to(settings_path: &Path, new_dir: &Path) -> std::io::Result<()> {
 
     let mut val = match fs::read_to_string(&settings_path) {
         Ok(raw) => serde_json::from_str::<Value>(&raw)
@@ -383,8 +433,8 @@ pub fn save_bootstrap_data_dir(new_dir: &Path) -> std::io::Result<PathBuf> {
 
     let formatted = serde_json::to_string_pretty(&val)
         .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
-    fs::write(&settings_path, formatted)?;
-    Ok(settings_path)
+    fs::write(settings_path, formatted)?;
+    Ok(())
 }
 
 fn detect_portable_data_dir(exe_dir: &Path) -> Option<PathBuf> {
@@ -427,6 +477,31 @@ fn read_bootstrap_data_dir(path: &Path) -> (Option<PathBuf>, Option<String>) {
     }
 }
 
+fn read_bootstrap_data_dir_with_legacy(
+    primary_path: Option<&Path>,
+    legacy_path: Option<&Path>,
+) -> (Option<PathBuf>, bool, Vec<String>) {
+    let mut warnings = Vec::new();
+    if let Some(primary) = primary_path {
+        if primary.exists() {
+            let (dir, warn) = read_bootstrap_data_dir(primary);
+            if let Some(w) = warn {
+                warnings.push(w);
+            }
+            return (dir, false, warnings);
+        }
+    }
+    if let Some(legacy) = legacy_path {
+        let (dir, warn) = read_bootstrap_data_dir(legacy);
+        if let Some(w) = warn {
+            warnings.push(w);
+        }
+        let promoted = dir.is_some();
+        return (dir, promoted, warnings);
+    }
+    (None, false, warnings)
+}
+
 fn read_legacy_config_data_dir(legacy_dir: &Path) -> Option<PathBuf> {
     let cfg_path = legacy_dir.join("config.json");
     let raw = fs::read_to_string(&cfg_path).ok()?;
@@ -439,6 +514,12 @@ fn read_legacy_config_data_dir(legacy_dir: &Path) -> Option<PathBuf> {
             Some(PathBuf::from(trimmed))
         }
     })
+}
+
+fn resolve_legacy_config_data_dir(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .find_map(|dir| read_legacy_config_data_dir(dir))
 }
 
 fn resolve_data_dir_from_inputs(inputs: &DataDirInputs) -> Result<ResolvedDataDir, String> {
@@ -513,6 +594,9 @@ fn is_fresh_data_dir(dir: &Path) -> bool {
 
 fn legacy_dir_has_migratable_files(old_dir: &Path) -> bool {
     if old_dir.join("config.json").is_file() {
+        return true;
+    }
+    if old_dir.join("settings").join("overrides.json").is_file() {
         return true;
     }
     let notebooks = old_dir.join("notebooks");
@@ -657,7 +741,52 @@ fn migrate_legacy_data_dir(old_dir: &Path, new_dir: &Path) -> Option<MigrationRe
         _ => {}
     }
 
+    let old_overrides = old_dir.join("settings").join("overrides.json");
+    match fs::symlink_metadata(&old_overrides) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            report
+                .errors
+                .push(format!("skipped symlink '{}'", old_overrides.display()));
+        }
+        Ok(meta) if meta.is_file() => {
+            let new_settings_dir = new_dir.join("settings");
+            if let Err(e) = fs::create_dir_all(&new_settings_dir) {
+                report.errors.push(format!(
+                    "failed to create directory '{}': {e}",
+                    new_settings_dir.display()
+                ));
+            } else {
+                match copy_file_no_overwrite(
+                    &old_overrides,
+                    &new_settings_dir.join("overrides.json"),
+                ) {
+                    Ok(true) => report.copied_files += 1,
+                    Ok(false) => report.skipped_existing += 1,
+                    Err(e) => report
+                        .errors
+                        .push(format!("failed to copy '{}': {e}", old_overrides.display())),
+                }
+            }
+        }
+        _ => {}
+    }
+
     Some(report)
+}
+
+fn migrate_first_legacy_data_dir(
+    candidates: &[PathBuf],
+    new_dir: &Path,
+) -> Option<MigrationReport> {
+    if !is_fresh_data_dir(new_dir) {
+        return None;
+    }
+    for old_dir in candidates {
+        if let Some(report) = migrate_legacy_data_dir(old_dir, new_dir) {
+            return Some(report);
+        }
+    }
+    None
 }
 
 pub fn load_config(paths: &RuntimePaths) -> AppConfig {
@@ -1159,6 +1288,189 @@ mod tests {
         assert!(report.errors[0].contains("skipped symlink"));
         assert!(new_dir.join("notebooks").join("real.ipynb").is_file());
         assert!(!new_dir.join("notebooks").join("link.ipynb").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bootstrap_legacy_spike_used_and_flagged_for_promotion_when_primary_missing() {
+        let base = unique_temp_dir("bootstrap-legacy-promote");
+        let primary = base.join("JupyterSandbox").join("settings.json");
+        let legacy = base.join("ejs-tauri-spike").join("settings.json");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(&legacy, r#"{"dataDir": "/tmp/spike-custom"}"#).unwrap();
+
+        let (dir, promoted, warnings) =
+            read_bootstrap_data_dir_with_legacy(Some(&primary), Some(&legacy));
+        assert_eq!(dir, Some(PathBuf::from("/tmp/spike-custom")));
+        assert!(promoted);
+        assert!(warnings.is_empty());
+
+        save_bootstrap_data_dir_to(&primary, dir.as_deref().unwrap()).unwrap();
+        let (reloaded, promoted2, warnings2) =
+            read_bootstrap_data_dir_with_legacy(Some(&primary), Some(&legacy));
+        assert_eq!(reloaded, Some(PathBuf::from("/tmp/spike-custom")));
+        assert!(!promoted2);
+        assert!(warnings2.is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bootstrap_primary_takes_precedence_over_legacy_even_if_empty() {
+        let base = unique_temp_dir("bootstrap-primary-wins");
+        let primary = base.join("JupyterSandbox").join("settings.json");
+        let legacy = base.join("ejs-tauri-spike").join("settings.json");
+        fs::create_dir_all(primary.parent().unwrap()).unwrap();
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(&primary, r#"{}"#).unwrap();
+        fs::write(&legacy, r#"{"dataDir": "/tmp/spike-custom"}"#).unwrap();
+
+        let (dir, promoted, warnings) =
+            read_bootstrap_data_dir_with_legacy(Some(&primary), Some(&legacy));
+        assert_eq!(dir, None);
+        assert!(!promoted);
+        assert!(warnings.is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_config_redirect_respects_priority_order() {
+        let base = unique_temp_dir("legacy-cfg-order");
+        let docs_spike = base.join("docs_spike");
+        let local_spike = base.join("local_spike");
+        let electron_ud = base.join("electron_ud");
+        fs::create_dir_all(&docs_spike).unwrap();
+        fs::create_dir_all(&local_spike).unwrap();
+        fs::create_dir_all(&electron_ud).unwrap();
+
+        fs::write(
+            electron_ud.join("config.json"),
+            r#"{"dataDir": "/tmp/from-electron"}"#,
+        )
+        .unwrap();
+        let candidates = vec![docs_spike.clone(), local_spike.clone(), electron_ud.clone()];
+        assert_eq!(
+            resolve_legacy_config_data_dir(&candidates),
+            Some(PathBuf::from("/tmp/from-electron"))
+        );
+
+        fs::write(
+            local_spike.join("config.json"),
+            r#"{"dataDir": "/tmp/from-local-spike"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_legacy_config_data_dir(&candidates),
+            Some(PathBuf::from("/tmp/from-local-spike"))
+        );
+
+        fs::write(
+            docs_spike.join("config.json"),
+            r#"{"dataDir": "/tmp/from-docs-spike"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_legacy_config_data_dir(&candidates),
+            Some(PathBuf::from("/tmp/from-docs-spike"))
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migration_candidates_picks_first_valid_source_and_copies_overrides() {
+        let base = unique_temp_dir("migrate-candidates");
+        let docs_spike = base.join("docs_spike");
+        let local_spike = base.join("local_spike");
+        let electron_data = base.join("electron_ud").join("data");
+        let target = base.join("target");
+
+        // Prepare Electron data (3rd priority) and local spike (2nd priority); docs_spike does not exist.
+        fs::create_dir_all(electron_data.join("notebooks")).unwrap();
+        fs::write(electron_data.join("notebooks").join("e.ipynb"), "electron").unwrap();
+        fs::create_dir_all(electron_data.join("Cache")).unwrap();
+        fs::write(electron_data.join("Cache").join("junk"), "junk").unwrap();
+
+        fs::create_dir_all(local_spike.join("notebooks")).unwrap();
+        fs::create_dir_all(local_spike.join("settings")).unwrap();
+        fs::create_dir_all(local_spike.join("logs")).unwrap();
+        fs::write(local_spike.join("notebooks").join("s.ipynb"), "spike").unwrap();
+        fs::write(local_spike.join("settings").join("overrides.json"), "{}").unwrap();
+        fs::write(local_spike.join("logs").join("app.log"), "log").unwrap();
+
+        let candidates = vec![docs_spike, local_spike.clone(), electron_data];
+        let report = migrate_first_legacy_data_dir(&candidates, &target)
+            .expect("migration should pick local_spike");
+        assert_eq!(report.source_dir, local_spike);
+        assert_eq!(report.copied_files, 2);
+        assert!(target.join("notebooks").join("s.ipynb").is_file());
+        assert!(target.join("settings").join("overrides.json").is_file());
+        assert!(!target.join("notebooks").join("e.ipynb").exists());
+        assert!(!target.join("Cache").exists());
+        assert!(!target.join("logs").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bundled_jupyterlite_candidates_uses_cargo_pkg_name() {
+        let exe_dir = PathBuf::from("/opt/app/bin");
+        let candidates = bundled_jupyterlite_candidates(&exe_dir);
+        assert!(candidates.contains(&PathBuf::from("/opt/app/lib/jupyter-sandbox/jupyterlite")));
+        assert!(candidates.contains(&PathBuf::from("/opt/app/share/jupyter-sandbox/jupyterlite")));
+    }
+
+    #[test]
+    fn seed_notebooks_are_valid_nbformat4_and_non_empty() {
+        assert_eq!(SEED_NOTEBOOKS.len(), 5);
+        for (name, content) in SEED_NOTEBOOKS {
+            let parsed: Value = serde_json::from_str(content)
+                .unwrap_or_else(|e| panic!("{name} must be valid JSON: {e}"));
+            assert_eq!(parsed["nbformat"], 4, "{name} nbformat must be 4");
+            let cells = parsed["cells"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{name} cells must be array"));
+            assert!(!cells.is_empty(), "{name} cells must not be empty");
+        }
+
+        let (_, welcome) = SEED_NOTEBOOKS
+            .iter()
+            .find(|(name, _)| *name == "welcome.ipynb")
+            .expect("welcome.ipynb must exist in SEED_NOTEBOOKS");
+        assert!(welcome.contains("JupyterSandbox"));
+        assert!(welcome.contains("ドキュメント\\\\JupyterSandbox"));
+        assert!(welcome.contains(".\\\\data"));
+        assert!(welcome.contains("01_basic_python.ipynb"));
+        assert!(welcome.contains("04_file_read_write.ipynb"));
+        assert!(welcome.contains("Shift + Enter"));
+    }
+
+    #[test]
+    fn seed_initial_notebooks_creates_missing_and_never_overwrites_existing() {
+        let base = unique_temp_dir("seed-notebooks");
+        fs::create_dir_all(&base).unwrap();
+
+        let existing_welcome = base.join("welcome.ipynb");
+        fs::write(&existing_welcome, "user-edited-welcome").unwrap();
+
+        seed_initial_notebooks(&base).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&existing_welcome).unwrap(),
+            "user-edited-welcome"
+        );
+        for (name, expected) in SEED_NOTEBOOKS {
+            if *name == "welcome.ipynb" {
+                continue;
+            }
+            assert_eq!(
+                fs::read_to_string(base.join(name)).unwrap(),
+                *expected,
+                "{name} should be seeded"
+            );
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

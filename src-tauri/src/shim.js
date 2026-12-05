@@ -39,7 +39,6 @@
   window.ElectronApp = {
     isElectron: false,
     isTauri: true,
-    isTauriSpike: true,
     openFile: function () {
       return window.__TAURI__.core.invoke("ejs_open_file");
     },

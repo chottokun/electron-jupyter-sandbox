@@ -152,7 +152,7 @@ await _sandbox_run_sync()
 
       // 設定が空の場合の安全なフォールバック
       if (pyodidePackages.length === 0 && piplitePackages.length === 0) {
-        pyodidePackages = ['matplotlib'];
+        pyodidePackages = ['matplotlib', 'pandas', 'numpy'];
         piplitePackages = ['japanize-noto-sans-jp', 'openpyxl'];
       }
 

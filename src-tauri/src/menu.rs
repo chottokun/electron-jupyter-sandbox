@@ -515,10 +515,10 @@ pub fn handle_menu_event(app: &AppHandle, id: &str) {
             let log_path = state.data_dir.join("logs").join("app.log");
             app.dialog()
                 .message(format!(
-                    "Electron Jupyter Sandbox v{ver}\n\n現在のデータ保存先:\n{data_dir}\n\nログ保存先:\n{}\n\n・完全隔離型 WebAssembly (Pyodide) 実行環境\n・ローカルフォルダ直結 & 自動双方向ファイル同期\n・オフライン保証 (外部通信遮断 / ポリシー制御)",
+                    "JupyterSandbox v{ver}\n\n現在のデータ保存先:\n{data_dir}\n\nログ保存先:\n{}\n\n・完全隔離型 WebAssembly (Pyodide) 実行環境\n・ローカルフォルダ直結 & 自動双方向ファイル同期\n・オフライン保証 (外部通信遮断 / ポリシー制御)",
                     log_path.display()
                 ))
-                .title("Electron Jupyter Sandbox")
+                .title("JupyterSandbox")
                 .kind(MessageDialogKind::Info)
                 .show(|_| {});
         }

@@ -75,7 +75,7 @@ fn main() {
 
             let parsed = tauri::Url::parse(&url)?;
             tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::External(parsed))
-                .title("Electron Jupyter Sandbox")
+                .title("JupyterSandbox")
                 .inner_size(1280.0, 800.0)
                 .initialization_script(include_str!("shim.js"))
                 .on_navigation(move |nav_url| {

@@ -1,12 +1,12 @@
-﻿ejs-tauri-spike ポータブル版 (Windows)
+﻿JupyterSandbox ポータブル版 (Windows)
 =====================================
 
-インストール不要のテスト用パッケージです。
+インストール不要のポータブル版パッケージです。
 
 使い方
 ------
 1. zip を任意のフォルダに展開する
-2. ejs-tauri-spike.exe をダブルクリックで起動する
+2. JupyterSandbox.exe をダブルクリックで起動する
    - exe と同じフォルダにある jupyterlite フォルダは消したり
      移動したりしないでください（アプリ本体の一部です）
    - exe と同じフォルダにある portable.marker をそのまま残しておくと、
@@ -29,16 +29,20 @@
   - data\config.json にプリロードパッケージ設定が保存されます
 
 portable.marker と data フォルダの両方を削除すると、通常版と同じ標準の保存先:
-  ドキュメント\ejs-tauri-spike
-が使われます（初回起動時、旧保存先 %LOCALAPPDATA%\ejs-tauri-spike\data に
-ノートブックや config.json がある場合は上書きせず自動コピーで移行します）。
+  ドキュメント\JupyterSandbox
+が使われます（初回起動時、旧保存先にノートブックや config.json がある場合は
+上書きせず自動コピーで移行します）。
+
+旧ポータブル版からのデータ引き継ぎ:
+  旧版の展開フォルダにある .\data\ フォルダを、新しい展開フォルダへ
+  そのままコピーしてから起動してください。
 
 保存先の変更方法と優先順位（上が優先）:
   1. 環境変数 EJS_DATA_DIR
-  2. %APPDATA%\ejs-tauri-spike\settings.json の "dataDir"
+  2. %APPDATA%\JupyterSandbox\settings.json の "dataDir"
      （メニュー「設定 → データ保存先フォルダを変更...」からも設定できます）
   3. ポータブルモード（exe と同じフォルダの portable.marker または data\）
-  4. ドキュメント\ejs-tauri-spike（標準の保存先）
+  4. ドキュメント\JupyterSandbox（標準の保存先）
 
 ネットワーク遮断の確認方法（任意）
 ----------------------------------

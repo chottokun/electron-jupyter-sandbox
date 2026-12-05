@@ -4,7 +4,7 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-BINARY="${1:-${EJS_TAURI_BIN:-$REPO_ROOT/src-tauri/target/release/ejs-tauri-spike}}"
+BINARY="${1:-${EJS_TAURI_BIN:-$REPO_ROOT/src-tauri/target/release/jupyter-sandbox}}"
 JUPYTERLITE_DIR="${2:-${EJS_JUPYTERLITE_DIR:-$REPO_ROOT/jupyterlite}}"
 DATA_DIR="${3:-${EJS_DATA_DIR:-}}"
 
