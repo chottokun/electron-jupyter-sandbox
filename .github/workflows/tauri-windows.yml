@@ -47,3 +47,33 @@ jobs:
           path: |
             tauri-spike/src-tauri/target/release/bundle/nsis/*.exe
           if-no-files-found: error
+
+      - name: Assemble portable package
+        shell: pwsh
+        working-directory: tauri-spike
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $release = 'src-tauri/target/release'
+          $stage = 'portable-stage'
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item "$release/ejs-tauri-spike.exe" $stage
+          Get-ChildItem "$release/*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination $stage
+          if (Test-Path "$release/jupyterlite/lab/index.html") {
+            Write-Host 'resources: using target/release/jupyterlite'
+            Copy-Item -Recurse "$release/jupyterlite" "$stage/jupyterlite"
+          } else {
+            Write-Host 'resources: falling back to repo jupyterlite build output'
+            Copy-Item -Recurse '../jupyterlite' "$stage/jupyterlite"
+          }
+          Copy-Item 'portable/README.txt' "$stage/README.txt"
+          if (!(Test-Path "$stage/jupyterlite/lab/index.html")) { throw 'portable stage missing jupyterlite/lab/index.html' }
+          if (!(Test-Path "$stage/jupyterlite/jupyter-lite.json")) { throw 'portable stage missing jupyterlite/jupyter-lite.json' }
+          Get-ChildItem $stage | Select-Object Name, Length
+
+      - name: Upload Windows portable package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ejs-tauri-windows-portable
+          path: tauri-spike/portable-stage/*
+          if-no-files-found: error

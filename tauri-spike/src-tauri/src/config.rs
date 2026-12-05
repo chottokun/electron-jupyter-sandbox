@@ -184,16 +184,32 @@ fn resolve_jupyterlite_dir() -> Result<PathBuf, String> {
 }
 
 fn default_data_dir() -> Result<PathBuf, String> {
-    if let Some(xdg) = non_empty_env("XDG_DATA_HOME") {
-        return Ok(xdg.join("ejs-tauri-spike").join("data"));
+    #[cfg(windows)]
+    {
+        if let Some(local_app_data) = non_empty_env("LOCALAPPDATA") {
+            return Ok(local_app_data.join("ejs-tauri-spike").join("data"));
+        }
+        let user_profile = non_empty_env("USERPROFILE")
+            .ok_or_else(|| "neither LOCALAPPDATA nor USERPROFILE is set".to_string())?;
+        Ok(user_profile
+            .join("AppData")
+            .join("Local")
+            .join("ejs-tauri-spike")
+            .join("data"))
     }
-    let home = non_empty_env("HOME")
-        .ok_or_else(|| "neither XDG_DATA_HOME nor HOME is set".to_string())?;
-    Ok(home
-        .join(".local")
-        .join("share")
-        .join("ejs-tauri-spike")
-        .join("data"))
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = non_empty_env("XDG_DATA_HOME") {
+            return Ok(xdg.join("ejs-tauri-spike").join("data"));
+        }
+        let home = non_empty_env("HOME")
+            .ok_or_else(|| "neither XDG_DATA_HOME nor HOME is set".to_string())?;
+        Ok(home
+            .join(".local")
+            .join("share")
+            .join("ejs-tauri-spike")
+            .join("data"))
+    }
 }
 
 fn resolve_data_dir() -> Result<PathBuf, String> {
