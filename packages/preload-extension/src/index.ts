@@ -73,6 +73,44 @@ const preloadPlugin: JupyterFrontEndPlugin<void> = {
 
     const preloadFinishedSessionIds = new Set<string>();
     const syncingSessionIds = new Set<string>();
+    type PreloadStatus = 'pending' | 'ok' | 'warning';
+    const preloadStatuses = new Map<string, PreloadStatus>();
+    const preloadWaiters = new Map<string, Array<(result: { status: 'ok' | 'warning' }) => void>>();
+
+    const completePreload = (sessionId: string, status: 'ok' | 'warning') => {
+      preloadFinishedSessionIds.add(sessionId);
+      preloadStatuses.set(sessionId, status);
+      const waiters = preloadWaiters.get(sessionId);
+      if (waiters) {
+        preloadWaiters.delete(sessionId);
+        for (const resolve of waiters) {
+          resolve({ status });
+        }
+      }
+      window.dispatchEvent(
+        new CustomEvent('jbox:preload-complete', {
+          detail: { sessionId, status }
+        })
+      );
+    };
+
+    // トースト監視に依存せずプリロード完了を待機できるよう window.__JBOX_PRELOAD__ を公開
+    (window as any).__JBOX_PRELOAD__ = {
+      waitForPreload: (sessionId: string): Promise<{ status: 'ok' | 'warning' }> => {
+        const current = preloadStatuses.get(sessionId);
+        if (current === 'ok' || current === 'warning') {
+          return Promise.resolve({ status: current });
+        }
+        return new Promise((resolve) => {
+          const list = preloadWaiters.get(sessionId) || [];
+          list.push(resolve);
+          preloadWaiters.set(sessionId, list);
+        });
+      },
+      getStatus: (sessionId: string): PreloadStatus | undefined => {
+        return preloadStatuses.get(sessionId);
+      }
+    };
 
     /**
      * セル実行後の双方向ファイル同期 (Host <-> Pyodide MEMFS)
@@ -125,6 +163,7 @@ await _sandbox_run_sync()
       const sessionId = sessionContext.session?.id || '';
       if (executedSessionIds.has(sessionId)) return;
       executedSessionIds.add(sessionId);
+      preloadStatuses.set(sessionId, 'pending');
 
       // jupyter-config-data から設定を取得
       let pyodidePackages: string[] = [];
@@ -446,12 +485,12 @@ await _sandbox_auto_preload()
       });
 
       future.done.then(() => {
-        preloadFinishedSessionIds.add(sessionId);
+        completePreload(sessionId, 'ok');
         console.log('[Preload] パッケージおよびホストデータのプリロードが完了しました:', { pyodidePackages, piplitePackages });
         showToast('✅ ライブラリとデータの準備が完了しました', 2500);
         refreshFileBrowser();
       }).catch(() => {
-        preloadFinishedSessionIds.add(sessionId);
+        completePreload(sessionId, 'warning');
         showToast('⚠️ プリロード中に一部警告が発生しました', 3000);
       });
     };
@@ -467,6 +506,7 @@ await _sandbox_auto_preload()
           const sid = nbPanel.sessionContext.session?.id || '';
           executedSessionIds.delete(sid);
           preloadFinishedSessionIds.delete(sid);
+          preloadStatuses.delete(sid);
           wasBusy = false;
         } else if (status === 'busy') {
           const sid = nbPanel.sessionContext.session?.id || '';
