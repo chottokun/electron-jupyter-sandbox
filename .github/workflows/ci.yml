@@ -19,16 +19,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: 'npm'
 
       - name: Install uv (Python package manager)
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
         with:
           version: "latest"
           enable-cache: true
@@ -44,24 +44,48 @@ jobs:
       - name: Security audit (Python / uv)
         run: uv run pip-audit
 
-  unit-and-regression-tests:
-    name: Unit, Regression & Wheel Tests
+  unit-and-integrity-tests:
+    name: Unit, Integrity & Wheel Tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+
+      - name: Install Tauri Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: 'npm'
 
       - name: Install uv (Python package manager)
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
         with:
           version: "latest"
           enable-cache: true
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
 
       - name: Install dependencies
         run: |
@@ -76,47 +100,112 @@ jobs:
           test -f jupyterlite/index.html || (echo "Missing jupyterlite/index.html" && exit 1)
           test -f jupyterlite/jupyter-lite.json || (echo "Missing jupyterlite/jupyter-lite.json" && exit 1)
 
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Run Rust clippy
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets
+
+      - name: Run JS unit & integrity tests
+        run: npm run test:js
+
       - name: Verify wheel integrity
         run: npm run wheels:verify
-
-      - name: Run policy simulation test
-        run: npm run test:simulation
-
-      - name: Run unit & adversarial tests
-        run: npm test
 
       - name: Run wheel tests (pytest)
         run: npm run test:wheels
 
-  e2e-playwright:
-    name: E2E Browser & Kernel Verification
+  e2e-tauri-server:
+    name: E2E Tauri Server & Playwright WebKit
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+
+      - name: Install Tauri Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: 'npm'
 
       - name: Install uv (Python package manager)
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
         with:
           version: "latest"
           enable-cache: true
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
 
       - name: Install dependencies
         run: |
           npm ci
           uv sync
 
-      - name: Install Playwright Chromium with system dependencies
-        run: uv run playwright install --with-deps chromium
+      - name: Install Playwright WebKit with system dependencies
+        run: uv run playwright install --with-deps webkit
 
-      - name: Build project assets
+      - name: Build project assets (Extensions + JupyterLite)
         run: npm run build
 
-      - name: Run E2E runner (JupyterLab UI & Pyodide execution)
-        run: npm run test:e2e:runner
+      - name: Build Tauri release binary
+        run: cargo build --release --manifest-path src-tauri/Cargo.toml
+
+      - name: Run Playwright WebKit E2E suite against Tauri server
+        run: |
+          set -euo pipefail
+          DATA_DIR="$(mktemp -d)"
+          LOG_FILE="$(mktemp)"
+          cleanup() {
+            if [ -n "${SERVER_PID:-}" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
+              kill "$SERVER_PID" || true
+              wait "$SERVER_PID" 2>/dev/null || true
+            fi
+            rm -rf "$DATA_DIR" "$LOG_FILE"
+          }
+          trap cleanup EXIT
+
+          EJS_SERVER_ONLY=1 \
+          EJS_JUPYTERLITE_DIR="$PWD/jupyterlite" \
+          EJS_DATA_DIR="$DATA_DIR" \
+          src-tauri/target/release/jupyter-sandbox >"$LOG_FILE" 2>&1 &
+          SERVER_PID=$!
+
+          SERVER_URL=""
+          for _ in $(seq 1 30); do
+            if grep -q "EJS_SERVER_URL=" "$LOG_FILE"; then
+              SERVER_URL="$(grep -m1 "EJS_SERVER_URL=" "$LOG_FILE" | sed 's/.*EJS_SERVER_URL=//')"
+              break
+            fi
+            sleep 0.5
+          done
+
+          if [ -z "$SERVER_URL" ]; then
+            echo "Failed to start Tauri server. Log:"
+            cat "$LOG_FILE"
+            exit 1
+          fi
+          echo "Tauri server listening at $SERVER_URL"
+
+          uv run python tests/e2e/e2e_webkit.py "$SERVER_URL" "$DATA_DIR"
+          uv run python tests/e2e/check_font_auto.py "$SERVER_URL"
+          uv run python tests/e2e/check_network_block.py "$SERVER_URL"

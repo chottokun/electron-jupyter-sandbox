@@ -1,0 +1,97 @@
+name: Tauri Windows Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "src-tauri/**"
+      - "packages/**"
+      - "wheels/**"
+      - "build/**"
+      - "jupyter_lite_config.json"
+      - "overrides.json"
+      - "package.json"
+      - "package-lock.json"
+      - "pyproject.toml"
+      - "uv.lock"
+      - "scripts/package_windows_portable.ps1"
+      - ".github/workflows/tauri-windows.yml"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "src-tauri/**"
+      - "packages/**"
+      - "wheels/**"
+      - "build/**"
+      - "jupyter_lite_config.json"
+      - "overrides.json"
+      - "package.json"
+      - "package-lock.json"
+      - "pyproject.toml"
+      - "uv.lock"
+      - "scripts/package_windows_portable.ps1"
+      - ".github/workflows/tauri-windows.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    name: Build Windows NSIS & Portable
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install uv (Python package manager)
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "latest"
+          enable-cache: true
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install dependencies
+        run: |
+          npm ci
+          uv sync
+
+      - name: Build project assets (Extensions + JupyterLite)
+        run: npm run build
+
+      - name: Build Tauri NSIS installer
+        run: npm run package:win
+
+      - name: Assemble portable package
+        shell: pwsh
+        run: pwsh -File scripts/package_windows_portable.ps1
+
+      - name: Upload NSIS installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jupyter-sandbox-windows-nsis
+          path: src-tauri/target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+
+      - name: Upload portable package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jupyter-sandbox-windows-portable
+          path: portable-stage/
+          if-no-files-found: error

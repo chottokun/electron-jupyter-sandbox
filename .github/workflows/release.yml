@@ -41,21 +41,29 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.release-please.outputs.tag_name || github.ref }}
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: 'npm'
 
       - name: Install uv (Python package manager)
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
         with:
           version: "latest"
           enable-cache: true
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
 
       - name: Install dependencies
         run: |
@@ -65,8 +73,29 @@ jobs:
       - name: Build project assets (Extensions + JupyterLite)
         run: npm run build
 
-      - name: Package Windows installer & portable binary
+      - name: Build Tauri NSIS installer
         run: npm run package:win
+
+      - name: Package Windows installer & portable ZIP into dist/
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = (Get-Content package.json | ConvertFrom-Json).version
+          if (Test-Path "dist") {
+            Remove-Item -Recurse -Force "dist"
+          }
+          New-Item -ItemType Directory -Path "dist" | Out-Null
+
+          $nsisSetup = Get-ChildItem -Path "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          if (-not $nsisSetup) {
+            throw "Missing NSIS setup executable in src-tauri/target/release/bundle/nsis/"
+          }
+          Copy-Item $nsisSetup.FullName -Destination "dist/JupyterSandbox-${version}-windows-setup.exe"
+
+          pwsh -File scripts/package_windows_portable.ps1 -StageDir "portable-stage"
+          Compress-Archive -Path "portable-stage/*" -DestinationPath "dist/JupyterSandbox-${version}-windows-portable.zip" -Force
+
+          Get-ChildItem -Path "dist"
 
       - name: Scan build artifacts with Microsoft Defender
         shell: pwsh
@@ -97,7 +126,7 @@ jobs:
           Get-Content dist/SHA256SUMS.txt
 
       - name: Attest Build Provenance (Artifact Attestations)
-        uses: actions/attest-build-provenance@v1
+        uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
             dist/*.exe
@@ -136,8 +165,8 @@ jobs:
             dist/SHA256SUMS.txt
           body: |
             ## 📦 Release Assets
-            - **Installer (NSIS)**: `setup.exe`
-            - **Portable Version**: `.zip`
+            - **Installer (NSIS)**: `JupyterSandbox-<version>-windows-setup.exe`
+            - **Portable Version**: `JupyterSandbox-<version>-windows-portable.zip`
             - **Checksum File**: `SHA256SUMS.txt`
 
             ## 🛡️ Security & Integrity Verification
@@ -155,5 +184,3 @@ jobs:
             Unsigned or newly signed open-source binaries may trigger Windows SmartScreen warnings ("Windows protected your PC").
             1. Click **"More info"** ("詳細情報").
             2. Click **"Run anyway"** ("実行").
-
-
