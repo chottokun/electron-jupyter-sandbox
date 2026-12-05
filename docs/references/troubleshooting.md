@@ -1,7 +1,7 @@
 ---
 type: Troubleshooting Knowledge
 title: トラブルシューティング & 既知の課題ナレッジベース
-description: ElectronとJupyterLite統合環境における既知の課題、ログ解析手法、解決策の集約。
+description: JupyterSandbox (Tauri 2 + WebView2 + JupyterLite) 環境における既知の課題、ログ解析手法、データ保存先仕様、および復旧手順の集約。
 tags:
   - troubleshooting
   - knowledge
@@ -15,50 +15,59 @@ generated:
 
 # トラブルシューティング & ナレッジベース
 
-本ドキュメントでは、Electron + JupyterLite (Pyodide Wasm) の統合環境開発において遭遇する特有の課題と解決策をまとめています。
+本ドキュメントでは、JupyterSandbox（Tauri 2 + WebView2 + JupyterLite / Pyodide Wasm）環境において遭遇する特有の課題、ログの確認方法、および復旧手順をまとめています。
 
-## 1. ログファイルによるデバッグ (`app.log`)
+---
 
-アプリのすべてのログ（Node.js, 内部HTTPサーバー, Renderer, Worker, セキュリティブロック）はプロジェクトルートの **`app.log`** に自動保存されます。
+## 1. ログファイルによるデバッグ (`logs/app.log`)
 
-## 2. 既知の課題と解決策一覧
+アプリケーションの動作ログ（起動時のパス解決、旧データ移行結果、内部 HTTP サーバー、エラー情報）は、データ保存先ディレクトリ配下の **`logs/app.log`** に自動保存されます（上限サイズ到達時に `app.log.1`〜`app.log.3` へローテーションされます）。
 
-### ① `TypeError: Cannot download from a non-remote location: 'jupyter://...'`
-* **事象**: 特権カスタムプロトコル（`jupyter://`）でアセットを配信した際、Pyodide の `micropip` がホイールのフェッチに失敗してカーネルが起動しない。
-* **原因**: `micropip` の内部実装が `http://` または `https://` スキームのみを有効なリモートロケーションとして受け付ける設計になっているため。
-* **解決策**: カスタムスキームではなく、メインプロセス内で **Node.js 標準の軽量ローカル HTTP サーバー（`http://127.0.0.1:<random_port>`）** を起動してアセットを配信する。
+* **メニューから開く**: アプリケーションメニューの「**ヘルプ**」（または設定系メニュー）→「**ログファイルを開く (app.log)**」から OS 既定のテキストエディタで直接開けます。
+* **データ保存先フォルダを開く**: メニューから「**データフォルダを開く**」を選択し、`logs/app.log` を確認してください。
 
-### ② `SyntaxError: Failed to construct 'WebSocket': The URL's scheme must be either 'ws' or 'wss'`
-* **事象**: カスタムプロトコル（`jupyter://`）上で JupyterLab が WebSocket 接続を作ろうとして例外が発生する。
-* **原因**: JupyterLab の URL スキーム推論が `jupyter:` を `ws:` に変換できないため。
-* **解決策**: ローカル HTTP サーバー配信に移行することで、自動的に `ws://127.0.0.1:<port>` となり解決。
+---
 
-### ③ `ImportError: cannot import name 'CompatibilityLayer' from 'micropip.package_index'`
+## 2. データ保存先の優先順位と旧版からの自動移行
+
+ノートブック（`notebooks/`）や設定（`config.json`）、ログ（`logs/app.log`）が保存されるデータディレクトリは、以下の優先順位で決定されます：
+
+1. **環境変数 `EJS_DATA_DIR`**（設定されている場合は最優先）
+2. **ユーザー設定ファイル**（Windows: `%APPDATA%\JupyterSandbox\settings.json` の `dataDir`。メニューの「データ保存先を変更...」で設定）
+3. **ポータブル版マーカー**（実行ファイルと同階層に `portable.marker` が存在する場合、同階層の `data/`）
+4. **旧版カスタム設定**（旧 Electron 版 `electron-jupyter-sandbox` の `config.json` にカスタム `dataDir` が記録されている場合はそのパスを引き継ぎ）
+5. **既定のドキュメントフォルダ**（Windows: `ドキュメント\JupyterSandbox`）
+
+### 旧版（Electron 版）からの自動移行
+* 上記 5 の既定フォルダ（`ドキュメント\JupyterSandbox`）が選択され、かつそのフォルダが新規状態（`notebooks/` 内にファイルが無く、`config.json` も存在しない）のときのみ、旧版のデータディレクトリから `notebooks/` および `config.json` が自動的にコピーされます（既存ファイルは上書きされません）。
+* 移行の成否やコピー件数は `logs/app.log` に記録されます。環境変数 `EJS_DATA_DIR` が設定されている場合はそちらが優先されるため、メニューから保存先を変更しても `EJS_DATA_DIR` を削除するまで環境変数が優先されます。
+
+---
+
+## 3. 既知の課題と解決策一覧
+
+### ① Windows で起動時に WebView2 エラーが出る／画面が表示されない
+* **事象**: Windows 10 などの環境でアプリを起動した際、WebView2 Runtime が見つからない旨のエラーダイアログが表示される、またはウィンドウが描画されない。
+* **原因**: Tauri 2 は OS の **Microsoft Edge WebView2 Runtime** を利用して JupyterLab UI を描画するため、未導入または破損している環境では起動できません。
+* **解決策**: Microsoft 公式ページから「**WebView2 ランタイム（Evergreen ブートストラップ / スタンドアロン インストーラー）**」をダウンロードしてインストールしたうえで、再度 JupyterSandbox を起動してください。
+
+### ② 長大な出力（大量の `print` や大きな表・画像）で UI が重くなる／固まったように見える
+* **事象**: ループ内で大量のテキストを出力したり、巨大な DataFrame や高解像度グラフを連続描画した結果、画面のスクロールや操作が極端に重くなる。
+* **解決策**:
+  1. **出力のスクロールを有効化**: 対象セルの出力エリアを右クリックし、「**出力のスクロールを有効化 (Enable Scrolling for Outputs)**」を選択すると、長い出力が折りたたみスクロール枠に収まり描画負荷を抑えられます。
+  2. **出力のクリア**: メニューバーの **`Edit` → `Clear Outputs of All Cells`**（すべてのセルの出力を消去）で肥大化した出力を破棄します。
+  3. **表示の再読み込みによる復旧**: UI が応答しづらくなった場合は、アプリケーションメニューの「**表示** → **再読み込み**」を実行して画面をリフレッシュしてください。ノートブック本体は `HostDrive` 経由でホストの `notebooks/` に逐次保存されているため、再読み込み後も作業内容を安全に復帰できます。
+
+### ③ カスタムプロトコル（`jupyter://`）ではなくローカル HTTP 配信を使う理由
+* **背景**: Pyodide の `micropip` / `piplite` は `http://` または `https://` スキームのみをリモートフェッチ先として受け付け、JupyterLab の URL 推論も `http:` を前提としています。
+* **構成**: 本アプリでは Rust (`tiny_http`) 製の内部ローカル HTTP サーバー（`src-tauri/src/server.rs`、`http://127.0.0.1:<port>`）が `COOP` / `COEP` / `CSP` ヘッダーを付与してアセットを配信しています。
+
+### ④ `ImportError: cannot import name 'CompatibilityLayer' from 'micropip.package_index'`
 * **事象**: Pyodide ランタイムロード中に `piplite` のインポートで失敗する。
-* **原因**: `jupyterlite-pyodide-kernel 0.8.5` が内包する `piplite` と、Pyodide `0.27.x` 系の `micropip` 内部 API にバージョンの非互換があるため。
-* **解決策**: `jupyter_lite_config.json` の `PyodideAddon.pyodide_url` に **`314.0.5`**（`jupyterlite-pyodide-kernel` の想定バージョン）を指定して再ビルドする。
+* **原因**: `jupyterlite-pyodide-kernel` が内包する `piplite` と、Pyodide の `micropip` 内部 API のバージョン不整合。
+* **解決策**: `jupyter_lite_config.json` の `PyodideAddon.pyodide_url` に想定バージョン（`314.0.5`）を指定して `npm run build:jupyter` で再ビルドする。
 
-### ④ `ValueError: Can't find a pure Python 3 wheel for: 'comm'`
-* **事象**: Pyodide 初期化時に `comm` パッケージの探索で PyPI（外部通信）にアクセスし、セキュリティ遮断されてカーネル起動が停止する。
-* **原因**: `comm` パッケージが Pyodide 標準バイナリに含まれておらず、初期化時にオンデマンドで PyPI を参照しようとするため。
-* **解決策**: `wheels/comm-*-py3-none-any.whl` をローカルにダウンロードし、`jupyter_lite_config.json` の `PipliteAddon.piplite_urls: ["wheels"]` で事前同梱・ローカルインデックス化する。
-
-### ⑤ `TypeError: Cannot read properties of undefined (reading 'registerSchemesAsPrivileged')`
-* **事象**: `npm start` 実行時に Electron API が未定義エラーとなる。
-* **原因**: 環境変数に `ELECTRON_RUN_AS_NODE=1` が設定されているため。
-* **解決策**: 実行時に `unset ELECTRON_RUN_AS_NODE` を行う。
-
-### ⑥ `Electron Security Warning (Insecure Content-Security-Policy)`
-* **事象**: 開発モードで DevTools に CSP の警告が表示される。
-* **原因**: レスポンスヘッダーに `Content-Security-Policy` が未指定だったため。
-* **解決策**: ローカル HTTP サーバーのレスポンスヘッダーに `Content-Security-Policy: default-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: data: http://127.0.0.1:* ws://127.0.0.1:*;` を付与して解消。
-
-### ⑦ 新規起動時や未保存ノートブックがある状態でウィンドウの「×」ボタンを押しても終了しない
-* **事象**: ノートブックを編集中のまま、または新規起動直後に Electron ウィンドウの「×」ボタンを押してもウィンドウが閉じない（無反応になる）。
-* **原因**: JupyterLab が未保存の変更（dirty state）を検出してブラウザの `beforeunload` ガードを有効化しているが、Electron ではデフォルトでブラウザの離脱確認プロンプトが表示されず、クローズ要求が内部でキャンセル（ブロック）されるため。
-* **解決策**: メインプロセス側で `mainWindow.webContents.on('will-prevent-unload')` をリスンし、Electron ネイティブの終了確認ダイアログ（「保存せずに終了 / キャンセル」）を表示してアンロード阻止を解除（`event.preventDefault()`）する。
-
-### ⑧ 再起動するたびに保存したノートブックや設定が消えてしまう
-* **事象**: ノートブックを保存してアプリを終了し、再度立ち上げるとファイル一覧が空になり、前回のデータが見当たらない。
-* **原因**: 内部HTTPサーバーが `server.listen(0)` でランダムポートを使用していたため、起動するたびにオリジン（`http://127.0.0.1:<port>`）が変わり、Chromium の同一生成元ポリシー（Same-Origin Policy）により別オリジンの IndexedDB が参照されていたため。
-* **解決策**: `DEFAULT_PORT = 58888` でポートを固定し、`app.requestSingleInstanceLock()` による多重起動防止と組み合わせることで同一オリジンを恒久的に維持する。
+### ⑤ `ValueError: Can't find a pure Python 3 wheel for: 'comm'`
+* **事象**: Pyodide 初期化時に `comm` パッケージの探索で PyPI（外部通信）にアクセスしようとして失敗する。
+* **原因**: `comm` パッケージが Pyodide 標準バイナリに含まれておらず、オンデマンドで外部インデックスを参照しようとするため。
+* **解決策**: `wheels/comm-*-py3-none-any.whl` を同梱し、`jupyter_lite_config.json` の `PipliteAddon.piplite_urls: ["wheels"]` でローカルインデックス化する（検証は `npm run wheels:verify` で実施）。

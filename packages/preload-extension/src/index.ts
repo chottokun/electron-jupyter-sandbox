@@ -152,7 +152,7 @@ await _sandbox_run_sync()
 
       // 設定が空の場合の安全なフォールバック
       if (pyodidePackages.length === 0 && piplitePackages.length === 0) {
-        pyodidePackages = ['matplotlib'];
+        pyodidePackages = ['matplotlib', 'pandas', 'numpy'];
         piplitePackages = ['japanize-noto-sans-jp', 'openpyxl'];
       }
 
@@ -187,6 +187,16 @@ async def _sandbox_auto_preload():
             await piplite.install(pip_pkgs, keep_going=True)
         except Exception as e:
             print(f"[Preload Warning] Piplite install failed: {e}")
+        importlib.invalidate_caches()
+        if any(p.lower().replace("_", "-") == "japanize-noto-sans-jp" for p in pip_pkgs):
+            try:
+                import importlib.util as _importlib_util
+                if _importlib_util.find_spec("matplotlib") is not None:
+                    import japanize_noto_sans_jp  # noqa: F401
+                    import matplotlib as _mpl
+                    _mpl.rcParams["axes.unicode_minus"] = False
+            except Exception as e:
+                print(f"[Preload Warning] japanize_noto_sans_jp init failed: {e}")
 
     async def _pull_host_files(only_new=False):
         try:

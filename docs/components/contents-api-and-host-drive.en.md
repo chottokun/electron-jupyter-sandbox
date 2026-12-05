@@ -3,11 +3,11 @@
 ---
 type: Component Specification
 title: Contents API & Host Drive Integration Specification
-description: Technical specification for Node.js FileContentsManager and Contents.IDrive extension for direct host OS directory binding and security validation.
+description: Technical specification for Rust (tiny_http) Contents API (src-tauri/src/contents.rs), Tauri bridge (shim.js + bridge.rs), and Contents.IDrive extension for direct host OS directory binding and security validation.
 tags:
   - contents-api
   - host-drive
-  - electron
+  - tauri
   - jupyterlab
   - security
 status: stable
@@ -16,24 +16,24 @@ generated:
   at: '2026-09-10T00:00:00Z'
 ---
 
-# Contents API & Host Drive Integration Specification (`src/contents-api.js` & `packages/host-drive-extension`)
+# Contents API & Host Drive Integration Specification (`src-tauri/src/contents.rs` & `packages/host-drive-extension`)
 
-This component provides the core architecture to bridge **"secure code execution inside WebAssembly (Pyodide) browser sandbox"** with **"direct file system operations on the host OS (`data/notebooks/`)"**.
+This component provides the core architecture to bridge **"secure code execution inside WebAssembly (Pyodide) browser sandbox"** with **"direct file system operations on the host OS (`notebooks/`)"**.
 
-It consists of a Node.js REST API delivery layer conforming to the official Jupyter Server `FileContentsManager` specification, paired with a TypeScript frontend JupyterLab extension that substitutes the primary default contents drive.
+It consists of a Rust REST API delivery layer conforming to the official Jupyter Server `FileContentsManager` specification (`src-tauri/src/contents.rs` & `src-tauri/src/server.rs`), a Tauri native dialog bridge (`src-tauri/src/shim.js` + `src-tauri/src/bridge.rs`), and a TypeScript frontend JupyterLab extension that substitutes the primary default contents drive.
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant UI as JupyterLab UI
     participant HD as HostDrive (Contents.IDrive)
-    participant Server as Node.js HTTP Server (/api/contents)
-    participant FCM as FileContentsManager (src/contents-api.js)
-    participant FS as Host File System (data/notebooks/)
+    participant Server as Rust HTTP Server (server.rs /api/contents)
+    participant FCM as Contents Handler (src-tauri/src/contents.rs)
+    participant FS as Host File System (notebooks/)
 
     UI->>HD: Notebook Save / File Operation Request
     HD->>Server: HTTP PUT / PATCH / DELETE / GET (/api/contents/path)
-    Server->>FCM: toOsPath(apiPath) Path Traversal Validation
+    Server->>FCM: resolve_safe_path(root, raw_rel) Path Traversal Validation
     alt Path Outside Boundary (.. or absolute path)
         FCM-->>Server: HTTP 403 Forbidden ("Access Denied")
         Server-->>UI: Display Error Dialog
@@ -48,58 +48,75 @@ sequenceDiagram
 
 ---
 
-## 1. Node.js Port of `FileContentsManager` (`src/contents-api.js`)
+## 1. Rust Contents API (`src-tauri/src/contents.rs`)
 
-A Node.js implementation port of the official Jupyter Server `FileContentsManager` specification (BSD-3-Clause).
+A Rust implementation of the official Jupyter Server `FileContentsManager` specification (BSD-3-Clause).
 
 ### Security & Path Traversal Prevention
-For every file operation request, the `toOsPath` method evaluates and verifies path boundaries against the host root directory (`rootDir` = `data/notebooks/`).
+For every file operation request, `resolve_safe_path` evaluates and verifies path boundaries against the host root directory (`notebooks_dir`).
 
-```javascript
-toOsPath(apiPath = '') {
-  const parts = String(apiPath).split(/[/\\]+/).filter(p => p !== '');
-  const osPath = path.resolve(this.rootDir, ...parts);
+```rust
+pub fn resolve_safe_path(root: &Path, raw_rel: &str) -> Result<PathBuf, u16> {
+    let decoded = percent_decode_str(raw_rel)
+        .decode_utf8()
+        .map_err(|_| 403u16)?;
 
-  const rel = path.relative(this.rootDir, osPath);
-  if (rel.startsWith('..') || path.isAbsolute(rel)) {
-    const err = new Error(`Access Denied: Path outside root directory (${apiPath})`);
-    err.statusCode = 403;
-    throw err;
-  }
-  return osPath;
+    if decoded.contains('\0') {
+        return Err(403);
+    }
+
+    let canonical_root = fs::canonicalize(root).map_err(|_| 500u16)?;
+    let mut candidate = canonical_root.clone();
+
+    for seg in decoded.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(403);
+        }
+        candidate.push(seg);
+    }
+    // Canonicalizes existing target (or nearest existing ancestor for new paths)
+    // and enforces starts_with(&canonical_root), returning 403 Forbidden otherwise.
+    ...
 }
 ```
 
-* **Boundary Escape Check**: If `path.relative` returns a path starting with `..` or attempts to escape the root directory, a `403 Forbidden` error is thrown immediately.
-* **Path Normalization**: All incoming paths with mixed slashes (`sub/../secret.txt`) are resolved via `path.resolve` prior to comparison, effectively eliminating directory traversal vectors.
+* **Null Byte & `..` Rejection**: Any request containing null bytes or `..` path segments after URL decoding is immediately rejected with `403 Forbidden`.
+* **Canonicalization & Symlink Boundary Check**: Existing targets (or the nearest existing ancestor for new files) are resolved via `fs::canonicalize` and verified with `starts_with(&canonical_root)`, eliminating directory traversal and symlink escape vectors.
 
 ### Supported Endpoints Specification
-The internal Node.js HTTP server (`src/server.js`) routes the following REST endpoints under `/api/contents/*`:
+The internal Rust HTTP server (`src-tauri/src/server.rs`) routes `/api/contents/*` to `contents::handle_request`:
 
-| HTTP Method | API Endpoint Path | Functionality | FCM Method |
+| HTTP Method | API Endpoint Path | Functionality | Handler Function |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/api/contents/:path*` | Fetch file or directory content model | `get(apiPath, options)` |
-| `PUT` | `/api/contents/:path*` | Save/update file, notebook, or directory | `save(model, apiPath)` |
-| `POST` | `/api/contents/:path*` | Create new untitled item or copy file | `newUntitled()` / `copy()` |
-| `PATCH` | `/api/contents/:path*` | Rename or move file/directory | `rename(oldApiPath, newApiPath)` |
-| `DELETE` | `/api/contents/:path*` | Delete file/directory | `delete(apiPath)` |
-| `GET/POST/DELETE` | `/api/contents/:path*/checkpoints` | List, create, restore, or delete checkpoints (`.ipynb_checkpoints`) | `listCheckpoints()`, etc. |
+| `GET` | `/api/contents/:path*` | Fetch file or directory content model | `dispatch` (`build_model`) |
+| `PUT` | `/api/contents/:path*` | Save/update file, notebook, or directory | `handle_put` |
+| `POST` | `/api/contents/:path*` | Create new untitled item or copy file (`copy_from`) | `handle_post` (`perform_copy_from`) |
+| `PATCH` | `/api/contents/:path*` | Rename or move file/directory | `handle_patch` |
+| `DELETE` | `/api/contents/:path*` | Delete file/directory | `handle_delete` |
+| `GET/POST/DELETE` | `/api/contents/:path*/checkpoints` | List, create, restore, or delete checkpoints (`.ipynb_checkpoints`) | `handle_checkpoints_root` / `handle_checkpoint_item` |
 
-### Internal HTTP Server (`src/server.js`) Modular Architecture
-Following the Single Responsibility Principle, `src/server.js` is partitioned into distinct helper modules:
+### Internal HTTP Server (`src-tauri/src/server.rs`) Modular Architecture
+`src-tauri/src/server.rs` separates concerns into dedicated functions:
 
-* **`serveStaticFile`**: Static asset delivery (HTML, JS, CSS, Wasm, Wheels). Encapsulates path traversal validation, existence check, MIME resolution, security headers (`COOP`/`COEP`/`CORP`/`CSP`), and stream piping.
-* **`buildCspHeader`**: Dynamic Content Security Policy header generation based on runtime network configuration (Strict vs Configurable).
-* **`injectJupyterLiteConfig`**: Pure data transformation injecting user overrides and preloaded package configurations (`pyodidePackages` / `piplitePackages`) into `jupyter-lite.json`.
-* **`handleCheckpointsRoute`**: Routing handler for `/api/contents/.../checkpoints` REST operations (create, list, restore, idempotent delete).
-* **`readJsonBody`**: Asynchronous stream helper reading and parsing request JSON payloads safely.
+* **`handle_static`**: Static asset delivery (HTML, JS, CSS, Wasm, Wheels). Encapsulates `resolve_safe_path` traversal validation, existence check, MIME resolution (`mime_for_path`), and security headers.
+* **`add_static_headers`**: Attaches `Cross-Origin-Opener-Policy`, `Cross-Origin-Embedder-Policy`, `Cross-Origin-Resource-Policy`, and strict Content Security Policy (`CSP`) headers.
+* **`handle_jupyter_lite_json` / `build_jupyter_lite_json_body`**: Injects user overrides and preloaded package configurations (`loadPyodideOptions.packages` / `piplitePreloadPackages`) into `jupyter-lite.json`.
+* **`contents::handle_request`**: Dispatches `/api/contents/...` and `/checkpoints` REST operations, including safe request body parsing (`read_body_bytes`).
 
-### Adversarial Testing Suite
-Automated adversarial verification in [tests/server.adversarial.test.js](file:///home/nobuhiko/Project/electron-jupyter-sandbox/tests/server.adversarial.test.js) tests edge cases with a "break things" mindset:
-1. **Multi-Encoding Traversal Defense**: Guards against double URL encoding (`%252e%252e%252f`), Windows backslashes (`..\`), and multi-slash prefixes, consistently yielding HTTP 404.
-2. **Malformed JSON Resilience**: Catches malformed payload syntax without crashing the process, returning HTTP 500 while remaining fully available for subsequent requests.
+### Tauri Native Bridge (`src-tauri/src/shim.js` + `src-tauri/src/bridge.rs`)
+Communication between the WebView2 frontend and OS native file dialogs (import/export) is mediated by the Tauri initialization shim (`shim.js`) and Rust commands (`bridge.rs`):
+
+* **Compatibility Shim (`shim.js`)**: Exposes `window.ElectronApp` (`isTauri: true`) on WebView initialization, bridging `window.__TAURI__.core.invoke` and event subscriptions (`app:file-imported` / `app:request-export-data`).
+* **Export Allowlist (`pending_export_targets` in `bridge.rs`)**: When exporting, only the absolute path explicitly chosen by the user in the native Save dialog is registered in `BridgeState.pending_export_targets` (`Mutex<HashSet<PathBuf>>`). `ejs_complete_export_file` verifies and consumes this allowlist entry before writing, preventing arbitrary file writes from frontend scripts.
+
+### Automated Verification
+Unit tests in `src-tauri/src/contents.rs` (`npm run test:rust`) and `tests/jupyterlite-integrity.test.js` verify boundary protection and API conformance:
+1. **Path Traversal Defense**: Guards against URL encoding, Windows backslashes (`\`), and non-existent parent paths.
+2. **Recursive Copy (`copy_from`)**: Verifies root/subdir/cross-directory copying and rejection of self-into-self traversal.
 3. **Idempotent Checkpoint Deletion**: Adheres to REST DELETE idempotency by responding with HTTP 204 when deleting non-existent checkpoints.
-4. **Dynamic CSP Policy Boundaries**: Verifies instant policy synchronization between strict isolation and external allowed modes.
 
 ---
 
@@ -150,5 +167,5 @@ npm run build:ext
 npm run build:jupyter
 
 # 3. Launch application for testing
-npm start
+npm run dev
 ```

@@ -34,7 +34,7 @@ generated:
 ## 🚀 推奨されるGitHub Actions自動化フロー
 
 ### 1. タグトリガーによる自動ビルド & パッケージング
-`v*.*.*` タグのプッシュをトリガーに、Windows環境のランナーで `electron-builder` を実行してインストーラー（NSIS）およびポータブル版（`.zip`）を生成します。
+`v*.*.*` タグのプッシュをトリガーに、Windows環境のランナー上で Tauri CLI（`tauri build --bundles nsis`）およびポータブル版組立てスクリプト（`scripts/package_windows_portable.ps1`）を実行し、インストーラー（`JupyterSandbox-<version>-windows-setup.exe`）およびポータブル版（`JupyterSandbox-<version>-windows-portable.zip`）を生成します。
 
 ### 2. ローカル Defender スキャン・チェックサム生成・SLSA 署名
 
@@ -44,8 +44,8 @@ generated:
 
 ### 3. GitHub Releases への公開
 
-* インストーラー（`setup.exe`）
-* ポータブル版（解凍するだけで動く `.zip`）
+* インストーラー（`JupyterSandbox-<version>-windows-setup.exe`）
+* ポータブル版（解凍するだけで動く `JupyterSandbox-<version>-windows-portable.zip`）
 * `SHA256SUMS.txt`
 * リリースノート（SLSA Provenance 検証手順、PowerShell ハッシュ検証コマンド、SmartScreen 注意事項）
 
@@ -59,7 +59,7 @@ generated:
 * READMEやリリースノートに、初回起動手順（「詳細情報」→「実行」）およびPowerShellハッシュ検証手順（`Get-FileHash`）が記載されていることを確認します。
 
 ```powershell
-Get-FileHash .\electron-jupyter-sandbox-setup.exe -Algorithm SHA256
+Get-FileHash .\JupyterSandbox-<version>-windows-setup.exe -Algorithm SHA256
 ```
 
 

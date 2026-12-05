@@ -2,92 +2,89 @@
 
 ---
 type: Playbook
-title: Electron パッケージング手順書
-description: Linux (AppImage), Windows (exe), macOS (dmg) 向けの配布用バイナリ生成手順。
+title: Tauri 2 パッケージング手順書
+description: Tauri 2 (Rust + OS WebView) を用いた Windows (NSIS / ポータブル ZIP)・Linux・macOS 向け配布パッケージ生成手順。
 tags:
   - packaging
-  - electron-builder
+  - tauri
+  - nsis
+  - portable
   - playbook
   - deployment
 status: stable
 generated:
   by: agent:antigravity
-  at: '2026-08-30T02:30:00Z'
+  at: '2026-12-05T07:00:00Z'
 ---
 
-# Electron パッケージング手順書
+# Tauri 2 パッケージング手順書
 
-本プレイブックでは、本デスクトップアプリを単一の実行可能ファイル（インストーラー / 単体実行バイナリ）にパッケージ化する手順を解説します。
+本プレイブックでは、Tauri 2 構成の `JupyterSandbox` を配布用パッケージ（Windows NSIS インストーラー / ポータブル ZIP 等）としてビルドする手順を解説します。
 
-## 1. ビルド準備
+## 1. 事前準備（アセットビルド）
+
+Tauri ビルド（`src-tauri/tauri.conf.json`）はリポジトリルートの `jupyterlite/` をバンドルリソースとして参照するため、事前に静的アセットを生成します。
+
 ```bash
-# Volta 環境のロード
-export VOLTA_HOME="$HOME/.volta"
-export PATH="$VOLTA_HOME/bin:$PATH"
-
-# アセットの一括ビルド
+npm ci
+uv sync
 npm run build
 ```
 
-## 2. プラットフォーム別パッケージングコマンド
+> `npm run build` は `build:ext`（JupyterLab 拡張 3 種）と `build:jupyter`（Pyodide 同梱 JupyterLite + `overrides.json` 焼き込み）を実行します。
 
-### 🐧 Linux (`.AppImage`)
-Linux 環境上でそのまま実行できます：
-```bash
-npm run package:linux
-```
-- **生成物**: `dist/JupyterSandbox-1.0.0.AppImage`
-- **実行方法**: `chmod +x dist/JupyterSandbox-1.0.0.AppImage && ./dist/JupyterSandbox-1.0.0.AppImage`
+## 2. Windows 向けパッケージング
 
----
-
-### 🪟 Windows (`.zip` ポータブル配布パッケージ)
-
-Windows 向けには、**アンチウイルス（EDR / Windows Defender）の誤検知（False Positive）を根本から防止するため、インストーラー（自己解凍スタブ）ではなく静的展開型の「ポータブル Zip 形式」を採用**しています。
-
-> [!TIP]
-> **なぜ Zip ポータブル形式なのか？**:
-> インストーラー（NSIS）や単一 Portable exe は、実行時に一時ディレクトリ（`%TEMP%`）へ動的にバイナリを展開してサブプロセスを起動する自己解凍動作を行います。無署名アプリの場合、この挙動がマルウェアのドロッパーと誤認され、アンチウイルスに隔離・削除されやすくなります。
-> 静的展開型の Zip 形式であれば、動的ドロップ挙動がなく、事前スキャンが容易なため最も誤検知されにくく、管理者権限（UAC）不要で安全に動作します。
-
-#### A. GitHub Actions クラウド自動ビルド（推奨）
-Windows 仮想マシン上でビルド・署名・SLSA 来歴証明の添付を全自動で行い、[GitHub Releases](https://github.com/chottokun/electron-jupyter-sandbox/releases) に公開します：
-```bash
-# タグを打ってプッシュ（正式リリース時）
-git tag v1.1.1
-git push origin v1.1.1
-
-# または GitHub CLI から手動実行
-gh workflow run release.yml
-```
-
-#### B. ローカル（Linux）でのビルド
+### A. NSIS インストーラー (`npm run package:win`)
+Windows 環境上で実行します：
 ```bash
 npm run package:win
 ```
+- **内部コマンド**: `tauri build --bundles nsis`（`devDependencies` の `@tauri-apps/cli` を使用）
+- **出力先**: `src-tauri/target/release/bundle/nsis/JupyterSandbox_<version>_x64-setup.exe`
+- **データ保存先**: 既定で `<Documents>\JupyterSandbox\`
 
-#### 生成物と解凍後のファイル構成 (`dist/`)
-- **生成物**: `dist/JupyterSandbox-<version>-windows.zip`
-
-解凍したフォルダには、`electron-builder` の `extraFiles` 機能により、ユーザーが大量の DLL の中から探す手間をなくすための起動バッチと案内テキストが**フォルダ最上部に自動配置**されます。
-
-```text
-JupyterSandbox-<version>-windows/
-├── 00_JupyterSandbox起動.bat    ← ★ ダブルクリックで即起動（最上部に表示）
-├── 00_はじめにお読みください.txt ← 利用案内・注意事項
-├── JupyterSandbox.exe           ← アプリ本体
-├── ffmpeg.dll, d3dcompiler.dll, ... (内部ランタイムDLL)
-├── locales/
-└── resources/
+### B. ポータブル版ステージ組立て (`scripts/package_windows_portable.ps1`)
+`npm run package:win`（または `cargo build --release --manifest-path src-tauri/Cargo.toml`）で生成したリリースバイナリを元に、自己完結ポータブル構成を組み立てます：
+```powershell
+pwsh -File scripts/package_windows_portable.ps1
+Compress-Archive -Path "portable-stage/*" -DestinationPath "dist/JupyterSandbox-<version>-windows-portable.zip" -Force
 ```
+- **生成される `portable-stage/` 構成**:
+  ```text
+  portable-stage/
+  ├── jupyter-sandbox.exe
+  ├── *.dll                        # 依存 DLL（存在する場合）
+  ├── jupyterlite/                 # Tauri 出力済み JupyterLite 静的ツリー
+  ├── portable.marker              # 自動ポータブルモード判定マーカー
+  ├── README.txt                   # 利用案内（build/portable/README.txt）
+  └── 01_同梱ライブラリと使い方.txt  # 同梱 Wheel リファレンス
+  ```
+- スクリプトは必須ファイル（`jupyter-sandbox.exe`, `jupyterlite/lab/index.html`, `jupyterlite/jupyter-lite.json`, `portable.marker`, `README.txt`, `01_同梱ライブラリと使い方.txt`）の存在を自動検証します。
+- 起動時は `portable.marker` の存在により自動的にポータブルモードとなり、データは実行ファイルと同階層の `.\data\` に保存されます。
 
-- **エンドユーザーへの配布方法**: `JupyterSandbox-<version>-windows.zip` をそのまま配布し、解凍して「`00_JupyterSandbox起動.bat`」を実行するよう案内します。
+## 3. Linux / macOS 向けパッケージング
 
----
-
-### 🍎 macOS (`.dmg`)
+各ターゲット OS 上で実行します（Linux では `libwebkit2gtk-4.1-dev` 等のシステム依存が必要です）：
 ```bash
+# Linux (.deb / .AppImage)
+npm run package:linux
+
+# macOS (.dmg)
 npm run package:mac
 ```
-- **生成物**: `dist/JupyterSandbox-1.0.0.dmg`
-*(※ macOS の DMG 生成・公証は macOS 実機または GitHub Actions macOS ランナーでの実行を推奨)*
+- **出力先**: `src-tauri/target/release/bundle/` 配下
+
+## 4. GitHub Actions による自動ビルド & リリース
+
+### PR / `main` push 検証 (`.github/workflows/tauri-windows.yml`)
+- `src-tauri/**`, `packages/**`, `wheels/**`, `build/**`, 設定ファイル等の変更時に `windows-latest` 上で自動実行されます。
+- NSIS インストーラーと `portable-stage/` の両方をビルドしてワークフローアーティファクトへアップロードします。
+
+### リリース公開 (`.github/workflows/release.yml`)
+- `release-please` によるリリース作成、`v*.*.*` タグ push、または `workflow_dispatch` で起動します。
+- `windows-latest` 上で以下を自動実行し、[GitHub Releases](https://github.com/chottokun/electron-jupyter-sandbox/releases) へ公開します：
+  1. `npm run build` ＋ `npm run package:win` → `dist/JupyterSandbox-<version>-windows-setup.exe`
+  2. `scripts/package_windows_portable.ps1` ＋ `Compress-Archive` → `dist/JupyterSandbox-<version>-windows-portable.zip`
+  3. Microsoft Defender スキャン（`MpCmdRun.exe`）
+  4. `SHA256SUMS.txt` 生成および SLSA Artifact Attestations 付与

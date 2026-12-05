@@ -1,5 +1,11 @@
 # Directory Update Log
 
+## 2026-12-05
+* **Tauri 2 Production Migration (`JupyterSandbox` v2.1.0)**: Replaced the Electron shell (`src/`) and `electron-builder` pipeline with Tauri 2 (`src-tauri/`) using Rust (`tiny_http` embedded server, `contents.rs` with `copy_from`, dynamic config reload, `log.rs` 5 MiB × 3 rotation, `shim.js` IPC bridge) and OS WebView (WebView2 / WebKitGTK).
+* **Identity & Data Compatibility**: Adopted `JupyterSandbox` (`io.github.chottokun.jupyter-sandbox`) with 4-tier data directory resolution (`EJS_DATA_DIR` > `settings.json` > portable `portable.marker` > `<Documents>/JupyterSandbox`), non-destructive legacy migration from Electron / spike paths, and bundled sample notebooks (`welcome.ipynb` + `01`–`04`).
+* **JupyterLab Overrides & CI Formalization**: Added root `overrides.json` (`maxNumberOutputs: 20`, `windowingMode: "contentVisibility"`, `showMinimap: false`, `maxAutoOpenSizeMB: 20`), formalized `ci.yml` (3 jobs with Playwright WebKit E2E against `EJS_SERVER_ONLY=1`), `tauri-windows.yml`, `release.yml`, and `scripts/package_windows_portable.ps1`.
+* **Core Documentation Revision**: Updated `README.{md,en.md}` and Tier-A docs (`system-overview.{md,en.md}`, `security-network-policy.{md,en.md}`, `version-matrix.{md,en.md}`, `packaging-guide.{md,en.md}`) to reflect the Tauri 2 architecture.
+
 ## 2026-10-16
 * **Local Server & Contents API Refactoring (PR #25)**: Modularized `src/server.js` by extracting `serveStaticFile`, `handleCheckpointsRoute`, `injectJupyterLiteConfig`, `buildCspHeader`, and `readJsonBody` to enforce separation of concerns and maintainability (by agent:antigravity & agent:jules)
 * **Adversarial Testing Suite**: Added [server.adversarial.test.js](file:///home/nobuhiko/Project/electron-jupyter-sandbox/tests/server.adversarial.test.js) covering directory traversal with multi-encoding/Windows separators, malformed JSON recovery, checkpoint error & idempotent delete semantics, and dynamic CSP policy boundaries (by agent:antigravity)

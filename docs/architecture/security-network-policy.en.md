@@ -3,105 +3,82 @@
 ---
 type: Architecture Specification
 title: Security & Network Policy Specification
-description: Technical architecture for external network control, defense-in-depth, and build-time security policies.
+description: External network control, defense-in-depth (CSP + WebView navigation guards), residual gaps, and future dual-variant plan in Tauri 2.
 tags:
   - security
   - network
   - policy
-  - electron
+  - tauri
+  - rust
   - pyodide
 status: stable
 generated:
   by: agent:antigravity
-  at: '2026-09-02T00:00:00Z'
+  at: '2026-12-05T07:00:00Z'
 ---
 
 # Security & Network Policy Specification
 
-Specification for network request filtering, multi-tier defense mechanisms, and build-time security policies in `electron-jupyter-sandbox`.
+Specification for external network control, defense-in-depth architecture, residual gaps, and future extensibility in `JupyterSandbox` (Tauri 2 production edition).
 
 ---
 
-## 🛡️ Core Principles & Multi-Tier Defense Architecture
+## 🛡️ Core Policy & Current Behavior (STRICT Fixed)
 
-This application delivers a secure Jupyter execution environment optimized for complete air-gapped isolation in local environments.
-To satisfy air-gap security requirements in corporate environments while retaining flexibility for general development, it employs a multi-tiered defense architecture combining **Build-Time Policies**, **Runtime Configuration**, and **Browser Security Headers (CSP/COEP)**.
+This application provides a secure Jupyter execution environment designed for complete air-gapped isolation on local machines.
+As of the Tauri 2 production migration, the application operates exclusively in **Fully Isolated (`STRICT`) mode**, blocking outbound network access.
 
 ```mermaid
 graph TD
-    A[Network Request from Pyodide / Renderer] --> B{Internal URL Check<br/>jupyter:, localhost, blob:, data:}
-    B -- Yes (Internal Request) --> C[Unconditional Pass]
-    B -- No (External Request) --> D{Build-Time Static Policy<br/>isNetworkConfigurable}
-    D -- false (Strict Mode) --> E[Force Block]
-    D -- true (Configurable Mode) --> F{Runtime Permission Check<br/>isExternalNetworkAllowed}
-    F -- false (OFF) --> E
-    F -- true (ON) --> G[Allow Request]
-    G --> H[CORP/CORS Header Auto-Fill & Dynamic CSP]
+    A[Request / Navigation from Pyodide or WebView] --> B{Local Server / Internal URI Check<br/>127.0.0.1:&lt;port&gt;, about:blank, blob:, data:}
+    B -- Yes (Internal) --> C[Allow (Pass)]
+    B -- No (External Origin) --> D{Defense-in-Depth Checks}
+    D -- fetch / XHR / WS --> E[Blocked by Strict Server CSP connect-src]
+    D -- Top-level Navigation --> F[Rejected by Tauri on_navigation]
+    D -- New Window / Popup --> G[Denied by Tauri on_new_window]
 ```
 
----
-
-## 🔒 Two Security Modes
-
-### 1. Strict Mode (Default / Air-Gapped)
-* **Target Audience**: Enterprise, confidential data processing, offline-only, air-gapped environments.
-* **Behavior Specification**:
-  * Outbound internet access is **permanently blocked at the code level**.
-  * Manual modification of `config.json` will NOT enable external network access (Defense-in-depth).
-  * Menu bar item displays `External Network: Fully Isolated (Locked)` in a disabled state.
-* **Build Command**:
-  ```bash
-  npm run package:win
-  # or
-  npm run package:linux
-  ```
-
-### 2. Configurable Mode
-* **Target Audience**: Personal projects, external API integrations, online PyPI package downloads, and external CDN scripts (OpenCV.js, etc.).
-* **Behavior Specification**:
-  * External network access is disabled by default.
-  * Users can enable/disable external connections via the application menu toggle `Allow External Network`.
-  * Enabling displays a **security warning dialog** and requires confirmation before reloading.
-* **Build Command**:
-  ```bash
-  npm run package:win:configurable
-  ```
+* The application menu item is fixed (disabled) as `External Network: Fully Isolated (Locked)`.
+* The legacy Electron `CONFIGURABLE` mode (`src/policy.json`, `package:win:configurable`) was removed during the Tauri 2 migration. Future re-introduction is planned via compile-time Cargo features.
 
 ---
 
 ## ⚙️ Architectural Layer Details
 
-### 1. Electron Session Layer (`src/security.js`)
-* **`onBeforeRequest`**: Inspects all network requests and immediately aborts non-whitelisted external connections via `callback({ cancel: true })`.
-* **`onHeadersReceived`**: When external networking is enabled, injects `Cross-Origin-Resource-Policy: cross-origin` and CORS headers into HTTP responses.
-* **Private Network Access (PNA) Relaxation**: Relaxes Chromium PNA restrictions when connecting from `127.0.0.1` to public internet addresses.
+### 1. Tauri WebView Guard Layer (`src-tauri/src/main.rs`)
+* **`on_navigation`**: Hooks top-level navigations and rejects (`false`) any URL other than `http://127.0.0.1:<bound_port>` and `about:blank`.
+* **`on_new_window`**: Unconditionally denies (`NewWindowResponse::Deny`) all new window / popup requests (`window.open()`, `target="_blank"`, etc.).
 
-### 2. Local HTTP Server & Browser Layer (`src/server.js`)
-* **Cross-Origin-Embedder-Policy (COEP)**: Uses `credentialless`. Satisfies Pyodide high-performance (`SharedArrayBuffer`) execution requirements while avoiding browser `AbortError` on external `fetch` calls.
-* **Dynamic Content Security Policy (CSP)**:
-  * **Blocked Mode**: `default-src 'self' ...; connect-src 'self' ...; script-src 'self' ...;`
-  * **Allowed Mode**: `connect-src * ...; script-src * ...; worker-src * ...; img-src * ...;`
+### 2. Embedded Rust HTTP Server & Browser Layer (`src-tauri/src/server.rs`)
+* **Strict `Content-Security-Policy` (CSP)**:
+  All HTTP responses carry a strict CSP restricting `connect-src` to the local server origin (`http://127.0.0.1:<port>`, `ws://127.0.0.1:*`) and `'self' blob: data:` (no `*` or external domains). Outbound `fetch`, `XHR`, WebSocket, and Pyodide `pyfetch` calls are blocked at the browser engine layer.
+* **Cross-Origin Isolation (`COOP` / `COEP` / `CORP`)**:
+  Sets `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: credentialless`, and `Cross-Origin-Resource-Policy: same-origin` to support Pyodide execution while maintaining origin isolation.
 
-### 3. Config Persistence & Security Mechanism (`src/config.js`, `src/main.js`)
-* **Immediate In-Memory Sync**: Toggling the network setting updates memory flags instantly without waiting for file I/O operations.
-* **UAC / Protected Directory Safe Fallback**: In write-restricted directories (e.g. `C:\Program Files`), automatically falls back to writeable `%APPDATA%` (`userData`) path for saving `config.json`.
+### 3. Filesystem Boundary (`src-tauri/src/config.rs`, `contents.rs`)
+* **Data Directory Boundary**: Python code runs inside WebAssembly (Pyodide), and the host only exposes `/api/contents` via `contents.rs`. Every path resolution normalizes paths and enforces prefix checks to block traversal outside `<data_dir>/notebooks/`.
 
 ---
 
-## 💻 Always Whitelisted Internal Schemes & URLs
+## ⚠️ Known Residual Gaps (Verification Record)
 
-The following URLs and schemes are always allowed regardless of security mode for core JupyterLite functionality and local AI integration:
+Because WebKitGTK and WebView2 do not expose a universal subresource hook equivalent to Electron's `session.webRequest.onBeforeRequest`, Tauri 2 relies on layered defense via strict CSP + WebView navigation guards (see `docs/archive/tauri-migration/RESULTS.md`, Phase 2 §3).
 
-* `jupyter://` : Bundled JupyterLite static assets
-* `http://localhost:*`, `http://127.0.0.1:*` : Bundled internal HTTP server and local LLMs (Ollama, LM Studio)
-* `devtools://` : Developer tools
-* `blob:`, `data:` : In-memory data URIs for chart rendering and image output
+1. **Subresource Channels Outside CSP / Non-Navigation Loads**: `on_navigation` applies only to top-level navigations; any specialized subresource channel not covered by CSP directives falls outside `on_navigation`.
+2. **Verification Scope**: External `fetch` and in-kernel `pyfetch` blocking via `connect-src` are proven by Playwright WebKit E2E (`tests/e2e/check_network_block.py`). Top-level external navigation blocking (`on_navigation`) is verified at the code level.
 
 ---
 
-## 📝 Configuration File (`config.json`) Specification
+## 💻 Allowed Internal URIs
 
-| Key | Type | Default | Description |
-| :--- | :---: | :---: | :--- |
-| `dataDir` | `string` | `"./data"` | Host directory path for notebooks and settings |
-| `allowExternalNetwork` | `boolean` | `false` | External network permission flag (Only effective in Configurable Mode) |
+Only the following URIs required by JupyterLite are permitted:
+
+* `http://127.0.0.1:<port>` / `ws://127.0.0.1:*` : Embedded Rust HTTP server
+* `about:blank` : Initial WebView navigation
+* `blob:`, `data:` : Internal data URIs for charts, images, and Web Workers
+
+---
+
+## 🔮 Future Dual-Variant Plan
+
+If a configurable mode (`CONFIGURABLE`) for personal development or external API access is reintroduced in the future, it will be implemented as a **compile-time Cargo feature** (e.g., `configurable-network`) rather than a mutable JSON policy file, ensuring that `STRICT` binaries never include code paths capable of enabling outbound network access.
