@@ -1,0 +1,273 @@
+use crate::config::{categorize_packages, AppConfig, RuntimePaths};
+use crate::contents;
+use serde_json::{Map, Value};
+use std::fs::{self, File};
+use std::path::Path;
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use tiny_http::{Header, Request, Response, Server, StatusCode};
+
+struct ServerState {
+    paths: RuntimePaths,
+    port: u16,
+    pyodide_pkgs: Vec<String>,
+    piplite_pkgs: Vec<String>,
+}
+
+fn bind_server() -> Result<(Server, u16), String> {
+    for port in 58888u16..=58988u16 {
+        let addr = format!("127.0.0.1:{port}");
+        if let Ok(srv) = Server::http(&addr) {
+            return Ok((srv, port));
+        }
+    }
+
+    let srv = Server::http("127.0.0.1:0")
+        .map_err(|e| format!("failed to bind fallback HTTP port: {e}"))?;
+    let port = srv
+        .server_addr()
+        .to_ip()
+        .map(|a| a.port())
+        .ok_or_else(|| "bound server did not report an IP port".to_string())?;
+    Ok((srv, port))
+}
+
+pub fn start(paths: RuntimePaths, app_cfg: AppConfig) -> Result<(u16, JoinHandle<()>), String> {
+    let (server, port) = bind_server()?;
+    let (pyodide_pkgs, piplite_pkgs) = categorize_packages(&paths, &app_cfg);
+
+    let state = Arc::new(ServerState {
+        paths,
+        port,
+        pyodide_pkgs,
+        piplite_pkgs,
+    });
+    let server = Arc::new(server);
+
+    let supervisor = thread::spawn(move || {
+        let mut workers = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let srv = Arc::clone(&server);
+            let st = Arc::clone(&state);
+            workers.push(thread::spawn(move || {
+                while let Ok(request) = srv.recv() {
+                    handle_connection(request, &st);
+                }
+            }));
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    Ok((port, supervisor))
+}
+
+fn handle_connection(request: Request, state: &ServerState) {
+    let method = request.method().to_string();
+    let url = request.url().to_string();
+    let path = url.split('?').next().unwrap_or("/");
+
+    let status = if path == "/api/contents" || path.starts_with("/api/contents/") {
+        contents::handle_request(request, &state.paths.notebooks_dir, &url)
+    } else {
+        handle_static(request, state, path)
+    };
+
+    crate::log_info!("{method} {path} -> {status}");
+}
+
+fn add_static_headers<R: std::io::Read>(mut resp: Response<R>, port: u16) -> Response<R> {
+    let csp = format!(
+        "default-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: data: http://127.0.0.1:{port}; worker-src 'self' blob:; connect-src 'self' blob: data: http://127.0.0.1:{port} ws://127.0.0.1:*;"
+    );
+    // Check-only override: EJS_COEP=require-corp switches the embedder policy
+    // (default remains credentialless, as shipped in the spike).
+    let coep = match std::env::var("EJS_COEP").as_deref() {
+        Ok("require-corp") => "require-corp",
+        _ => "credentialless",
+    };
+    let headers = [
+        ("Content-Security-Policy", csp.as_str()),
+        ("Cross-Origin-Opener-Policy", "same-origin"),
+        ("Cross-Origin-Embedder-Policy", coep),
+        ("Cross-Origin-Resource-Policy", "cross-origin"),
+        ("Cache-Control", "no-cache"),
+    ];
+    for (k, v) in headers {
+        if let Ok(h) = Header::from_bytes(k.as_bytes(), v.as_bytes()) {
+            resp.add_header(h);
+        }
+    }
+    resp
+}
+
+fn ensure_object_field<'a>(obj: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
+    let entry = obj
+        .entry(key.to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !entry.is_object() {
+        *entry = Value::Object(Map::new());
+    }
+    entry.as_object_mut().expect("verified object")
+}
+
+fn build_merged_kernel_settings(
+    config_data: &Map<String, Value>,
+    plugin_id: &str,
+    pyodide_pkgs: &[String],
+    piplite_pkgs: &[String],
+) -> Value {
+    let existing = config_data
+        .get("settingsOverrides")
+        .and_then(|v| v.as_object())
+        .and_then(|m| m.get(plugin_id))
+        .and_then(|v| v.as_object())
+        .or_else(|| {
+            config_data
+                .get("litePluginSettings")
+                .and_then(|v| v.as_object())
+                .and_then(|m| m.get(plugin_id))
+                .and_then(|v| v.as_object())
+        });
+
+    let mut merged = existing.cloned().unwrap_or_default();
+
+    if merged.get("pyodideUrl").map_or(true, |v| v.is_null()) {
+        merged.insert(
+            "pyodideUrl".to_string(),
+            Value::String("./static/pyodide/pyodide.mjs".to_string()),
+        );
+    }
+
+    let load_opts = ensure_object_field(&mut merged, "loadPyodideOptions");
+    load_opts.insert("packages".to_string(), serde_json::json!(pyodide_pkgs));
+
+    merged.insert(
+        "piplitePreloadPackages".to_string(),
+        serde_json::json!(piplite_pkgs),
+    );
+
+    Value::Object(merged)
+}
+
+fn handle_jupyter_lite_json(request: Request, state: &ServerState, json_path: &Path) -> u16 {
+    let raw = match fs::read_to_string(json_path) {
+        Ok(s) => s,
+        Err(e) => {
+            let resp = Response::from_string(format!("Failed to read jupyter-lite.json: {e}"))
+                .with_status_code(StatusCode(500));
+            let _ = request.respond(resp);
+            return 500;
+        }
+    };
+
+    let mut root: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            let resp = Response::from_string(format!("Invalid jupyter-lite.json: {e}"))
+                .with_status_code(StatusCode(500));
+            let _ = request.respond(resp);
+            return 500;
+        }
+    };
+
+    if !root.is_object() {
+        root = Value::Object(Map::new());
+    }
+    let root_obj = root.as_object_mut().expect("verified object");
+    let config_data = ensure_object_field(root_obj, "jupyter-config-data");
+
+    let plugin_id = "@jupyterlite/pyodide-kernel-extension:kernel";
+    let merged_kernel_settings = build_merged_kernel_settings(
+        config_data,
+        plugin_id,
+        &state.pyodide_pkgs,
+        &state.piplite_pkgs,
+    );
+
+    ensure_object_field(config_data, "settingsOverrides")
+        .insert(plugin_id.to_string(), merged_kernel_settings.clone());
+    ensure_object_field(config_data, "litePluginSettings")
+        .insert(plugin_id.to_string(), merged_kernel_settings);
+
+    let body = serde_json::to_string(&root).unwrap_or_else(|_| "{}".to_string());
+    let mut resp = Response::from_string(body).with_status_code(StatusCode(200));
+    if let Ok(h) = Header::from_bytes("Content-Type", "application/json; charset=utf-8") {
+        resp.add_header(h);
+    }
+    let resp = add_static_headers(resp, state.port);
+    let _ = request.respond(resp);
+    200
+}
+
+fn mime_for_path(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+
+    match ext.as_deref() {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json" | "map") => "application/json; charset=utf-8",
+        Some("wasm") => "application/wasm",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("whl" | "zip" | "data") => "application/octet-stream",
+        _ => "application/octet-stream",
+    }
+}
+
+fn handle_static(request: Request, state: &ServerState, raw_path: &str) -> u16 {
+    let rewritten = if raw_path == "/" || raw_path.is_empty() {
+        "/lab/index.html".to_string()
+    } else if let Some(rest) = raw_path.strip_prefix("/lab/pypi/") {
+        format!("/pypi/{rest}")
+    } else if let Some(rest) = raw_path.strip_prefix("/lab/static/") {
+        format!("/static/{rest}")
+    } else {
+        raw_path.to_string()
+    };
+
+    let rel = rewritten.trim_start_matches('/');
+    let target = match contents::resolve_safe_path(&state.paths.jupyterlite_dir, rel) {
+        Ok(p) => p,
+        Err(code) => {
+            let resp = Response::from_string("Forbidden").with_status_code(StatusCode(code));
+            let _ = request.respond(add_static_headers(resp, state.port));
+            return code;
+        }
+    };
+
+    if !target.is_file() {
+        let resp = Response::from_string("Not Found").with_status_code(StatusCode(404));
+        let _ = request.respond(add_static_headers(resp, state.port));
+        return 404;
+    }
+
+    if target.file_name().and_then(|n| n.to_str()) == Some("jupyter-lite.json") {
+        return handle_jupyter_lite_json(request, state, &target);
+    }
+
+    let file = match File::open(&target) {
+        Ok(f) => f,
+        Err(_) => {
+            let resp = Response::from_string("Internal Server Error").with_status_code(StatusCode(500));
+            let _ = request.respond(add_static_headers(resp, state.port));
+            return 500;
+        }
+    };
+
+    let mime = mime_for_path(&target);
+    let mut resp = Response::from_file(file).with_status_code(StatusCode(200));
+    if let Ok(h) = Header::from_bytes("Content-Type", mime) {
+        resp.add_header(h);
+    }
+    let resp = add_static_headers(resp, state.port);
+    let _ = request.respond(resp);
+    200
+}

@@ -8,7 +8,7 @@ yarn.lock
 
 
 # Build Outputs & Generated Assets
-dist/
+/dist/
 jupyterlite/
 .jupyterlite.doit.db
 packages/*/lib/
@@ -34,3 +34,9 @@ config.json
 Thumbs.db
 .vscode/
 .idea/
+
+# Tauri & Portable Staging
+src-tauri/target/
+src-tauri/gen/*
+!src-tauri/gen/capabilities/
+portable-stage/
