@@ -10,18 +10,23 @@ tags:
   - security
   - strict-policy
   - mcp
-status: draft
+status: approved
+approved_at: '2026-12-05'
 generated:
   by: agent:design-neon
   at: '2026-12-05T12:10:00Z'
+amended:
+  by: agent:design-neon
+  at: '2026-12-05T12:35:00Z'
 ---
 
 # エージェント連携レーン設計書
 
-本書は、`JupyterSandbox`（リポジトリ: `jupyter-sandbox`、Tauri 2 本番版）に対して、外部エージェント（Hermes Agent 系等）がノートブックを生成・ヘッドレス実行・検証し、「実行確認済み」のノートブックを利用者へ安全に引き渡すための **エージェント連携レーン** のアーキテクチャ設計を定義する。
+本書は、`JupyterSandbox`（リポジトリ: `jupyter-sandbox`、Tauri 2 本番版）に対して、外部エージェント（Hermes Agent 系等）がノートブックを生成・ヘッドレス実行・検証し、あるいは**利用者が作成した既存ノートブックを隔離環境で訂正・実行確認**して、「実行確認済み」のノートブックを利用者へ安全に引き渡すための **エージェント連携レーン** のアーキテクチャ設計を定義する。
 
 > [!IMPORTANT]
-> 本書では **コード・実測に基づく事実**（根拠となるファイル／モジュール名を付記）と、**設計提案・推測・要確認事項** を明示的に区別して記述する。
+> 本書では **コード・実測に基づく事実**（根拠となるファイル／モジュール名を付記）と、**設計決定・推測・要確認事項** を明示的に区別して記述する。
+> また、初版で提示した判断分岐 8 件は 2026-12-05 に利用者承認を得たうえで、CLI セッション型操作の Phase 1 先行導入・利用者ノートブック訂正用途・公式ドキュメント成果物化・実装方式（セッションデーモンおよび実行ブリッジ拡張）の決定を反映し、第 7 章の **決定事項** として確定している。
 
 ---
 
@@ -63,38 +68,44 @@ generated:
 | **(b) Jupyter カーネルプロトコル（WebSocket）直接接続** | 標準 Jupyter Server の `/api/sessions` + `/api/kernels/<id>/channels` (WebSocket) を実装し、エージェントが Jupyter プロトコルで直接セルを実行する。 | **極めて高**（現行 `server.rs` に WS/カーネル層は皆無。`tiny_http` 置換または別 WS サーバ構築＋ブラウザ内 Pyodide との中継プロトコル実装が必要） | **中**（ステートフルな長時間セッション管理・クリーンアップ漏れリスク増） | **低**（既存 HTTP 構造・E2E 資産との親和性が低い） | **中**（`ws://127.0.0.1:*` 上で任意実行チャネルが開くため、認証・Origin 検証を厳格に新設する必要あり） | 不採用 |
 | **(c) Gate A ハーネス転用（UI DOM 駆動）** | `tests/e2e/e2e_webkit.py` をそのまま拡張し、エージェント側が Playwright で JupyterLab UI のクリック・キーボード入力・DOM テキスト取得を行う。 | **最小**（既存スクリプトの流用のみ） | **低〜中**（隔離・後始末の責務が呼び出し側へ漏れやすい） | **高**（Gate A そのまま） | **高**（同一サーバ CSP を利用） | 不採用（PoC 試作未満） |
 
-### 1.3 推奨案: ジョブ指向「Run API」と既存 Contents API の役割分担
+### 1.3 決定案: バッチ「Run API」と CLI セル粒度「Session 操作」の二層契約
 
-推奨は **(a-2) ジョブ指向の実行 API（CLI / MCP / 必要時ローカル HTTP で共通スキーマ）** である。
+採用方針は **(a-2) ジョブ指向の実行 API（外部ランナー分離型）** を軸とし、**MCP ツール面はバッチ Run 型先行** としつつ、**CLI には Phase 1 からセル粒度のセッション型操作を併設する** 二層構成である（第 5.3 章・第 7 章 決定 #8 参照）。
 
 1. **Contents API に実行責務を混ぜない**: `src-tauri/src/contents.rs` は Jupyter `FileContentsManager` 互換（CRUD・`copy_from`・`checkpoints`）に専念させ、回帰 22/22 PASS の安定性を維持する。
-2. **「1 ノートブック実行 = 1 Run」の宣言的契約**:
-   - エージェントが欲しいのは「カーネルへ低水準メッセージを送ること」ではなく、**「入力 `.ipynb`（＋任意のデータファイル）を渡し、全セルを実行し、構造化結果 JSON・実行済み `.ipynb`・生成ファイルを受け取ること」** である。
-   - したがって API の中心リソースは **Run（実行ジョブ）** とする。
+2. **バッチ契約（1 ノートブック一括検証 = 1 Run）**:
+   - エージェント生成ノートブックの自律検証・CI 検証では、**「入力 `.ipynb`（＋任意のデータファイル）のコピーを渡し、全セルを実行し、構造化結果 JSON・実行済み `.ipynb`・生成ファイルを受け取ること」** が基本単位となる。
+   - MCP（Phase 2）ではこの Run 型を最初の公開ツール面として集中実装する。
+3. **セッション契約（Phase 1 CLI 先行: 1 隔離ノートブック対話 = 1 Session）**:
+   - 利用者が作成したノートブックの訂正・実行確認では、「エラーの出たセルを訂正し、**直したセルから先だけ再実行する**」操作が自然であり、毎回コールドスタートして先頭から再実行するコストを避けたい。
+   - そのため CLI では Phase 1 から `session start` → セル参照／訂正／単体・範囲実行／コード文字列実行 → `session close` のセッション型操作を提供する。
 
 ```mermaid
 flowchart LR
-    Agent["外部エージェント (Hermes / CLI / MCP)"] -->|"RunRequest (入力ipynb, 添付ファイル, 上限設定)"| Runner["Agent Runner オーケストレータ"]
+    Agent["外部エージェント (Hermes / CLI / MCP)"] -->|"RunRequest / Session コマンド"| Runner["Agent Runner オーケストレータ"]
     Runner -->|"EJS_SERVER_ONLY=1 + EJS_DATA_DIR=隔離Dir"| RustSrv["既存 Rust サーバ (server.rs / contents.rs)"]
     Runner -->|"Headless + URL許可リスト遮断"| Browser["ヘッドレスブラウザ (WebKit / Chromium)"]
     Browser <-->|"127.0.0.1 動的ポート (厳格CSP + Contents API)"| RustSrv
     Browser -->|"UI非依存実行結果 + 監査ログ"| Runner
     RustSrv -->|"実行済み .ipynb + 同期済み生成ファイル"| Runner
-    Runner -->|"RunResult JSON + artifacts"| Agent
+    Runner -->|"RunResult / Session結果 JSON + artifacts"| Agent
 ```
 
-#### 論理 API 契約（CLI / MCP / HTTP で同一スキーマを共有）
+#### 論理 API 契約（CLI / MCP / 将来 HTTP で共通スキーマを共有）
 
 将来ローカル HTTP 表面を追加する場合の参考エンドポイントと、CLI/MCP での対応操作は以下の通りである。
 
-| 操作 | 論理エンドポイント（HTTP 採用時） | CLI 相当 | MCP ツール相当 | 役割 |
+| 操作 | 論理エンドポイント（HTTP 採用時） | CLI 相当（Phase 1） | MCP ツール相当（Phase 2 先行 / 将来拡張） | 役割 |
 |---|---|---|---|---|
-| ノートブック実行 | `POST /api/v1/runs` | `jbox-agent run <nb.ipynb>` | `sandbox_run_notebook` | 隔離環境を作成し、ノートブックを全セル（または指定セル範囲）実行して `RunResult` を返す |
-| パッケージ一覧確認 | `GET /api/v1/capabilities` | `jbox-agent capabilities` | `sandbox_list_capabilities` | 同梱 Pyodide/wheel パッケージ一覧、既定プリロード、上限値（タイムアウト・stdout 上限）を返す |
-| 成果物取得 | `GET /api/v1/runs/{id}/artifacts/{path}` | 出力ディレクトリ参照 | `sandbox_read_artifact` | 生成された画像・CSV・ログ・実行済み `.ipynb` を取得する |
+| ノートブック一括実行 | `POST /api/v1/runs` | `jbox-agent run <nb.ipynb>` | `sandbox_run_notebook`（Phase 2 必須） | 隔離環境を作成し、入力ノートブックのコピーを全セル（または指定範囲）実行して `RunResult` を返す |
+| セッション開始 | `POST /api/v1/sessions` | `jbox-agent session start <nb.ipynb>` | *Phase 2 後半〜3 任意拡張* | 隔離環境を起動し、入力ノートブックのコピーを開いてプリロード完了まで待機。`session_id` を返す |
+| セッション内セル操作 | `POST /api/v1/sessions/{id}/...` | `jbox-agent session get-cells / set-cell / run-cell / exec` | *Phase 2 後半〜3 任意拡張* | カーネル状態を保持したままセル一覧取得、ソース差し替え（訂正）、`index`/`cell_id` 指定実行・範囲再実行、任意コード文字列実行を行う |
+| セッション終了 | `DELETE /api/v1/sessions/{id}` | `jbox-agent session close <session_id>` | *Phase 2 後半〜3 任意拡張* | MEMFS 同期・`.ipynb` 保存・`artifacts/` 確定を行い、ブラウザ・Rust サーバ・一時領域を破棄する |
+| パッケージ一覧確認 | `GET /api/v1/capabilities` | `jbox-agent capabilities` | `sandbox_list_capabilities`（Phase 2 必須） | 同梱 Pyodide/wheel パッケージ一覧、既定プリロード、上限値（タイムアウト・stdout 上限）を返す |
+| 成果物取得 | `GET /api/v1/runs/{id}/artifacts/{path}` | 出力ディレクトリ参照（および明示 `--publish-to`） | `sandbox_read_artifact`（Phase 2 必須） | 生成された画像・CSV・ログ・実行済み `.ipynb` を取得する |
 
 > [!NOTE]
-> `POST /api/v1/runs` の入力には、既存 Contents API で書かれたファイルパス指定だけでなく、**入力ファイル群（`.ipynb` + データファイル）を隔離作業領域へ明示コピーするステージング手順**を標準とする（第 4 章参照）。
+> `run` および `session start` の入力は常に読み取り専用として扱い、**入力ファイル群（`.ipynb` + データファイル）を隔離作業領域へ明示コピーするステージング手順**を標準とする（第 4 章・第 5.1 章参照）。原本ノートブックには一切触れない。
 
 ---
 
@@ -111,19 +122,22 @@ Pyodide (`314.0.5`) はブラウザ／WebView の WASM 環境に依存する。�
 
 ヘッドレスブラウザ内で Pyodide を UI 非依存に駆動する方法には、以下の 2 方式がある。
 
-#### 方式 2-B（Phase 1 推奨）: JupyterLab サービス API 直接駆動（非 UI 実行ブリッジ）
+#### 方式 2-B（Phase 1 決定）: JupyterLab サービス API 直接駆動（非 UI 実行ブリッジ）
 
-JupyterLab ページ（`/lab/index.html`）をヘッドレスブラウザで開くが、Gate A (`tests/e2e/e2e_webkit.py`) のような DOM クリック・キーボード入力（`.jp-LauncherCard`, `.cm-content`, `Shift+Enter`）は**一切使わない**。代わりに、専用の軽量 JupyterLab 拡張（または初期化フック）が JupyterLab の内部サービス（`IDocumentManager`, `INotebookTracker`, `NotebookPanel.sessionContext`, `kernel.requestExecute`）を直接操作する関数をページ内へ公開し、Playwright の `page.evaluate()` から呼び出す。
+JupyterLab ページ（`/lab/index.html`）をヘッドレスブラウザで開くが、Gate A (`tests/e2e/e2e_webkit.py`) のような DOM クリック・キーボード入力（`.jp-LauncherCard`, `.cm-content`, `Shift+Enter`）は**一切使わない**。代わりに、専用の独立 JupyterLab 拡張 `packages/agent-bridge-extension`（第 2.3 章参照）が JupyterLab の内部サービス（`IDocumentManager`, `INotebookTracker`, `NotebookPanel.sessionContext`, セルモデル, `kernel.requestExecute`）を直接操作する関数群をページ内（`window.__JBOX_AGENT_BRIDGE__`）へ公開し、Playwright の `page.evaluate()` から呼び出す。
 
 * **動作シーケンス**:
   1. `docManager.open(notebookPath)` で隔離 `notebooks/` 内の対象 `.ipynb` を開く。
-  2. `preload-extension` のプリロード完了（現在の DOM トースト `#sandbox-status-toast` 監視ではなく、明確な JS Promise／イベント完了フラグで待機）を確認する。
-  3. セルを先頭から 1 セルずつ `kernel.requestExecute`（またはモデル連携付き実行）で実行し、`iopub` メッセージから `stream` / `display_data` / `execute_result` / `error` を直接収集しつつ、セルモデルの `outputs` と `execution_count` を更新する。
-  4. 最終セル完了後、明示的に `await builtins._sandbox_push_memfs_files()` を完了待ち（現行 `preload-extension/src/index.ts` L280-288 の `post_run_cell` は `loop.create_task` の非同期起動であり完了保証がないため、明示 `await` でレースを防ぐ）。
+  2. `preload-extension` が公開するプリロード完了インターフェース（`window.__JBOX_PRELOAD__.waitForPreload(sessionId)`、第 2.3 章参照）を `await` し、DOM トースト `#sandbox-status-toast` に一切依存せずプリロード完了を確定待機する。
+  3. セル実行を行う:
+     * **バッチ Run**: 先頭から 1 セルずつ（または指定範囲を）`kernel.requestExecute` で実行し、`iopub` メッセージから `stream` / `display_data` / `execute_result` / `error` を直接収集しつつ、セルモデルの `outputs` と `execution_count` を更新する。
+     * **CLI セッション操作**: 開いた `NotebookPanel` とカーネル状態を維持したまま、ブリッジ経由で `getCells()`・`setCellSource(target, source)`・`runCell(target)`（`index` / `cell_id` 指定または範囲実行）・`execCode(code)`（ノートブックセルを変更しないアドホック実行）を繰り返し受け付ける。
+  4. 実行完了後（セッションでは `close` 時または明示同期時）、明示的に `await builtins._sandbox_push_memfs_files()` を完了待ちする（現行 `preload-extension/src/index.ts` L280-288 の `post_run_cell` は `loop.create_task` の非同期起動であり完了保証がないため、明示 `await` でレースを防ぐ）。
   5. `context.save()` で実行済み `.ipynb` を HostDrive (`/api/contents`) 経由でホストディスクへ永続化する。
 * **長所**:
   * `jupyterlite-pyodide-kernel 0.8.5`・IPython マジック・トップレベル `await`・`preload-extension`・`host-drive-extension` が**デスクトップ版と 100% 同一**に動作する。
   * DOM セレクタ破損・フォーカス欠落（`RESULTS.md` Phase 2 で報告された Xvfb 下のフォーカス問題等）から完全に解放される。
+  * 同一ブリッジでバッチ実行と Phase 1 CLI セッション型操作（セル参照・訂正・任意セル実行）の両方を自然に支えられる。
 * **短所**:
   * JupyterLab 4 のフロントエンド資産ロード時間（数秒）とメモリオーバーヘッドがかかる。
   * セル出力を JupyterLab のモデルへ反映するため、Phase 0 の「カーネル側 stdout 上限」がないと大量 `print` 時の再描画停滞（`RESULTS.md`）の影響を受け得る。
@@ -138,9 +152,41 @@ JupyterLab UI を一切ロードせず、同じ Rust サーバから配信され
   * `jupyterlite-pyodide-kernel` が行う IPython 初期化・`piplite` URL 解決・`matplotlib-inline`（SVG 出力含む）・トップレベル `await` の挙動を自前で等価再現し、デスクトップ版とのパリティを維持し続ける保守コストが発生する。
 
 > [!TIP]
-> **推奨移行戦略**: まず **Phase 1 で方式 2-B（JupyterLab サービス API 直接駆動）＋ Phase 0 のカーネル側 stdout 上限** を実装し、「デスクトップ版との 100% パリティ」と「UI DOM 非依存」を最小コストで確立する。起動レイテンシや並列密度が実運用のボトルネックになった段階で、外部 API 契約を一切変えずに内部を **方式 2-A** へ置換（またはモード追加）する。
+> **確定した移行戦略（第 7 章 決定 #1）**: まず **Phase 1 で方式 2-B（JupyterLab サービス API 直接駆動）＋ Phase 0 のカーネル側 stdout 上限** を実装し、「デスクトップ版との 100% パリティ」と「UI DOM 非依存」を最小コストで確立する。起動レイテンシや並列密度が実運用のボトルネックになった段階で、外部 API 契約を一切変えずに内部を **方式 2-A** へ置換（またはモード追加）する。
 
-### 2.3 ヘッドレスブラウザエンジンと強制停止の設計
+### 2.3 方式 2-B 実行ブリッジ拡張のパッケージングとプリロード完了同期（決定）
+
+#### 1. パッケージング比較と決定: `packages/agent-bridge-extension` として独立分離
+
+現行リポジトリでは、自前 JupyterLab 拡張は単一責務ごとに `packages/*`（`ai-copy-extension`, `preload-extension`, `host-drive-extension`）へ分離され、`package.json` の `build:ext` と `jupyter_lite_config.json` の `federated_extensions` で統合される構成になっている（事実）。実行ブリッジの配置について以下を比較し、**新規パッケージ `packages/agent-bridge-extension` としての分離**を決定する。
+
+| 観点 | 案 A: `packages/agent-bridge-extension` として新規分離（決定） | 案 B: `packages/preload-extension` へ相乗り |
+|---|---|---|
+| **責務と依存の明確さ** | `preload-extension` は `@jupyterlab/notebook`（`INotebookTracker`）のみに依存し、プリロード・MEMFS 同期・stdout 上限に専念できる。実行ブリッジが必要とする `@jupyterlab/docmanager`（`IDocumentManager`）やセルモデル操作・セッション API を独立パッケージへ閉じ込められる。 | デスクトップ版の必須初期化拡張に `IDocumentManager` 依存とエージェント向けセル編集・実行制御ロジックが混入し、責務が肥大化する。 |
+| **デスクトップ版への保守リスク** | エージェントレーン側の変更（セッション API 拡張等）が、デスクトップ版のプリロード／MEMFS 同期の安定性を壊すリスクを構造的に分離できる。 | プリロード改修とブリッジ改修が同一コードに絡み、回帰範囲が広がる。 |
+| **将来の方式 2-A 移行・着脱性** | 将来方式 2-A へ移行した際、`jupyter_lite_config.json` から 1 行外すだけで完全に切り離せる。 | 既存拡張内から機能だけ剥がすリファクタが必要になる。 |
+| **初期セットアップコスト** | パッケージ雛形追加＋`package.json` (`build:ext`)・`jupyter_lite_config.json` への 1 行追加のみで軽微。 | ファイル追加不要だが長期保守コストが高い。 |
+
+#### 2. プリロード完了の待機方法（トースト監視からの脱却）
+
+現行 `packages/preload-extension/src/index.ts` では、プリロード完了状態はクロージャ内の `preloadFinishedSessionIds`（L72）に閉じ込められており、外部へは DOM トースト `#sandbox-status-toast`（L310, L314）と `console.log` でしか通知されない（事実）。これを以下の明確な完了同期契約に改める。
+
+1. **`preload-extension` 側での完了状態公開**:
+   * `window.__JBOX_PRELOAD__` に軽量な状態オブジェクトを公開する（パッケージ間のビルド時相互依存を増やさない疎結合なインターフェース）。
+   * 提供メソッド:
+     * `waitForPreload(sessionId: string): Promise<PreloadResult>`: 対象 `sessionId` のプリロードが完了した時点で resolve する Promise を返す（既に完了済みなら即座に resolve、開始前なら待機用 deferred Promise を生成して保持）。`PreloadResult` には `{ sessionId, ok, pyodidePackages, piplitePackages, warnings, durationMs }` を格納する。
+     * `getStatus(sessionId: string): PreloadResult | { status: 'pending' } | null`: 現在状態の同期参照。
+   * あわせて完了時に `window.dispatchEvent(new CustomEvent('jbox:preload-complete', { detail: result }))` を発火する。
+   * `runPreload` 内の `future.done.then(...)` / `.catch(...)` の両経路で必ず resolve し（警告・失敗時は `ok: false` と詳細を返す）、待機側が永遠にハングしないことを保証する。
+   * カーネル再起動（`status === 'restarting' || status === 'autorestarting'`, L325）時には、当該 `sessionId` の Promise／状態をリセットし、再プリロード完了を正しく待てるようにする。
+2. **`agent-bridge-extension` 側での待機**:
+   * `docManager.open(notebookPath)` → `await nbPanel.sessionContext.ready` により `sessionId` を確定した直後、`await window.__JBOX_PRELOAD__.waitForPreload(sessionId)` を待つ。これにより、トースト文言変更・描画遅延・非表示タイミングに一切依存しない確定的なプリロード同期を実現する。
+
+#### 3. デスクトップ版（窓あり）同梱時の露出に関する影響評価
+
+デスクトップ版（Tauri 2 窓あり）とヘッドレス版は同一の `jupyterlite/` ビルドを共有するため、`packages/agent-bridge-extension` のアセットもデスクトップ版の WebView に同梱される。セキュリティ・UI・安定性の観点で評価すると、まず本拡張はネットワークポート・WebSocket・`window.postMessage` リスナー・Tauri IPC コマンド（`src-tauri/src/bridge.rs`）を一切新設せず、さらに Pyodide は独立した Web Worker 内で動作するためノートブック内の Python コードからメインスレッドの `window` オブジェクトへ直接到達する経路は存在しない（デスクトップ版は厳格 CSP と `on_navigation` / `on_new_window` により外部オリジン読み込みも遮断している）。これに加えて多層防御として、**ブリッジ公開を明示オプトイン制（例: ヘッドレス起動時のみ URL クエリ `?jboxAgentBridge=1`、または `EJS_SERVER_ONLY=1` かつ `EJS_AGENT_BRIDGE=1` 指定時に `server.rs` が `jupyter-lite.json` へ注入する設定フラグが真のときのみ `window.__JBOX_AGENT_BRIDGE__` を登録）**とし、通常のデスクトップ起動時は `activate()` が即座に return する設計とする。これにより、デスクトップ利用時には `window` へのブリッジ露出・DOM 操作・イベント購読・メモリ消費のすべてが実質ゼロとなり、セキュリティ境界にも利用者の操作体験にも影響を与えない。
+
+### 2.4 ヘッドレスブラウザエンジンと強制停止の設計
 
 * **エンジン選定**:
   * **Playwright WebKit**: 既存 CI (`tests/e2e/e2e_webkit.py`, `check_font_auto.py`, `check_network_block.py`) と同一で、Linux Tauri の WebKitGTK に近い挙動を検証できる。
@@ -150,7 +196,7 @@ JupyterLab UI を一切ロードせず、同じ Rust サーバから配信され
   * **事実**: `RESULTS.md` Check 1 により、WebKitGTK 2.52.6 では `COEP: require-corp` 下でも `SharedArrayBuffer` が `undefined` であり、Pyodide はシングルスレッドで動作する。このため `SharedArrayBuffer` 前提の `pyodide.setInterruptBuffer()` による協調的割り込みは WebKit 系では期待できない。
   * **設計**: セル／ジョブタイムアウト到達時の確実な回収手段として、ランナーは**ブラウザコンテキスト／ブラウザプロセスの強制終了（`browser.close()` → タイムアウト後 `SIGKILL`）**および**紐づく `EJS_SERVER_ONLY=1` プロセスの終了**を行う。これにより、無限ループする非信頼コードでも確実にリソースを回収できる。
 
-### 2.4 窓あり（Tauri アプリ内）と窓なし（ヘッドレス）の位置づけ
+### 2.5 窓あり（Tauri アプリ内）と窓なし（ヘッドレス）の位置づけ
 
 | 形態 | 主な利用者 | 役割・位置づけ | 制約・原則 |
 |---|---|---|---|
@@ -300,16 +346,16 @@ JupyterLab UI を一切ロードせず、同じ Rust サーバから配信され
 
 ### 4.1 同時実行の分離単位
 
-エージェントレーンでは **「1 Run = 1 完全隔離サンドボックス」** を分離の最小単位とする。
+エージェントレーンでは **「1 Run または 1 Session = 1 完全隔離サンドボックス」** を分離の最小単位とする。
 
 ```text
 <agent_runs_root>/
-  └── <run_id>/
+  └── <run_id | session_id>/
         ├── data/                     <-- EJS_DATA_DIR に指定
         │     ├── config.json         <-- プリロード設定（明示指定または既定）
-        │     ├── logs/app.log        <-- この Run 専用の Rust サーバログ
-        │     └── notebooks/          <-- この Run 専用の隔離ワークスペース
-        │           ├── <input.ipynb>
+        │     ├── logs/app.log        <-- この Run / Session 専用の Rust サーバログ
+        │     └── notebooks/          <-- この Run / Session 専用の隔離ワークスペース
+        │           ├── <input.ipynb> (原本からの読み取り専用コピー)
         │           └── <staged input files...>
         └── artifacts/                <-- ランナーが収集する出力・実行済み ipynb・JSON レポート
               ├── run_result.json
@@ -319,22 +365,22 @@ JupyterLab UI を一切ロードせず、同じ Rust サーバから配信され
 ```
 
 1. **OS プロセス・ポート・ファイルシステム分離**:
-   * Run ごとに一時ディレクトリ `<agent_runs_root>/<run_id>/data` を作成し、`EJS_DATA_DIR` に指定して `EJS_SERVER_ONLY=1` の Rust サーバを起動する。
+   * Run / Session ごとに一時ディレクトリ `<agent_runs_root>/<id>/data` を作成し、`EJS_DATA_DIR` に指定して `EJS_SERVER_ONLY=1` の Rust サーバを起動する。
    * **根拠**: `src-tauri/src/config.rs` L525-531 より、`EJS_DATA_DIR` は bootstrap `settings.json`・ポータブル・Documents のすべてに最優先する。ポートも `server.rs` L15-31 の空きポート自動探索で衝突しない。
-   * **既存実装上の注意点（事実）**: `config.rs` L202 の `seed_initial_notebooks` は起動時に `welcome.ipynb` 他 5 ファイルを自動シードする。隔離 Run の `notebooks/` にサンプルが混ざらないよう、Phase 0/1 でシード抑止の環境変数（例: `EJS_NO_SEED=1`）を追加するか、スナップショット比較時に既知シード名を除外する設計とする（前者の `EJS_NO_SEED=1` を推奨）。
+   * **既存実装上の注意点（事実）**: `config.rs` L202 の `seed_initial_notebooks` は起動時に `welcome.ipynb` 他 5 ファイルを自動シードする。隔離環境の `notebooks/` にサンプルが混ざらないよう、Phase 0 でシード抑止の環境変数 `EJS_NO_SEED=1` を追加する。
 2. **ブラウザ・WASM・ストレージ分離**:
-   * Run ごとに独立したヘッドレスブラウザインスタンス（または独立 `BrowserContext`）を起動し、終了時に破棄する。Pyodide の Python メモリ、MEMFS、IndexedDB、ServiceWorker 状態は Run 間で一切共有されない。
+   * Run / Session ごとに独立したヘッドレスブラウザインスタンス（または独立 `BrowserContext`）を起動し、終了時に破棄する。Pyodide の Python メモリ、MEMFS、IndexedDB、ServiceWorker 状態は異なる Run / Session 間で一切共有されない（同一 Session 内の継続範囲は第 5.3 章で規定）。
 3. **同時実行数制御とリソース保護**:
-   * Pyodide + ブラウザ 1 インスタンスあたり数百 MB 級のメモリを消費するため、ランナー側で同時実行上限（既定 `max_concurrency = 2`、設定可能）と一時ディレクトリの TTL 自動清掃（例: 完了後 N 時間、または上限容量超過時に古い Run から削除）を設ける。
+   * Pyodide + ブラウザ 1 インスタンスあたり数百 MB 級のメモリを消費するため、ランナー側でバッチ Run と常駐 Session を合算した同時実行上限（既定 `max_concurrency = 2`、セッション同時上限 `max_sessions = 2`、設定可能）と、セッション TTL・一時ディレクトリの TTL 自動清掃を設ける。
 
 ### 4.2 作業ディレクトリと利用者データの分離
 
-エージェントの作業領域と、人間の本番データディレクトリ（インストーラ版の `Documents/JupyterSandbox/notebooks/` やポータブル版の `exe横/data/notebooks/`）は **完全に分離** する。
+エージェントの作業領域と、人間の本番データディレクトリ（インストーラ版の `Documents/JupyterSandbox/notebooks/` やポータブル版の `exe横/data/notebooks/`）は **完全に分離** する。これはエージェント生成ノートブックだけでなく、**利用者が作成した既存ノートブックの訂正・実行確認用途でも例外なく適用する**。
 
-* **Staging（隔離投入）**: 入力 `.ipynb` と必要データファイルのみを一時 `data/notebooks/` にコピーして実行する。
+* **Staging（隔離コピー・原本不干渉）**: 入力 `.ipynb`（利用者作成ノートブックを含む）と必要データファイルは読み取り専用入力として扱い、コピーのみを一時 `data/notebooks/` へ配置して実行・訂正する。Runner は入力元の原本ファイルに一切触れない（書き込み・リネーム・チェックポイント作成を行わない）。
 * **Verify（検証）**: 全セル正常完了・エラーなし・`policy_audit.blocked_requests_count == 0` 等を検証する。
-* **Publish（明示的受け渡し）**: 検証合格した成果物のみを、呼び出し元が明示した受け渡し先（例: Discord 添付用の artifact パス、あるいは利用者が明示指定した `<data_dir>/notebooks/agent-inbox/<YYYYMMDD>_<run_id>/`）へ **非破壊（既存ファイルを上書きしない）** で配置する。
-* これにより、エージェントが試行錯誤で生成した中間ノートブックやエラー残骸で利用者の作業フォルダを汚すことがない。
+* **Artifact Return & Publish（成果物返却と明示的・非破壊書き戻し）**: 実行確認済みの訂正版／生成版ノートブックは既定で成果物（`artifacts/executed/<name>.ipynb`）として返却する。利用者の `notebooks/` 等への書き戻しは、**明示オプション（`--publish-to <dir>`）が指定された場合のみ、非破壊（既存ファイルと同名なら上書きせず連番／タイムスタンプ付与またはエラー拒否）**で行う。
+* これにより、エージェントが試行錯誤で生成した中間ノートブックやエラー残骸で利用者の作業フォルダを汚すことや、利用者の原本ノートブックを誤って破壊する事故を構造的に防ぐ。
 
 ### 4.3 信頼境界（エージェントがローカル側にいる前提）
 
@@ -389,23 +435,93 @@ flowchart TB
 
 ---
 
-## 5. Hermes 連携の表面
+## 5. 対象用途・Hermes 連携の表面・CLI セッション設計
 
-### 5.1 連携インターフェースの候補比較
+### 5.1 対象とする 2 つの正式用途
+
+本エージェント連携レーンは、以下の **2 つの用途を正式対象** として設計する。
+
+1. **用途 A: エージェント生成ノートブックの検証・引き渡し**
+   * 利用者の依頼（Discord 等）に基づき、エージェントが新規ノートブック草案を生成 → 隔離環境で一括実行（`run` / `sandbox_run_notebook`）→ エラー時は自己修正ループ → 全セル合格後に実行済み `.ipynb` と生成ファイル・グラフ画像を返却する。
+2. **用途 B: 利用者が作成したノートブックの訂正・実行確認**
+   * 利用者が手元で作成した既存 `.ipynb`（エラーを含むもの、Pyodide 環境で動かなくなったもの、グラフや集計の修正依頼など）を入力として受け取り、エージェントが隔離環境で実行確認・エラー原因特定・該当セルの訂正・再実行検証を行う。
+   * **利用者ノートブック訂正における不変原則**:
+     1. **原本不干渉**: Runner は入力ノートブックの**コピーを隔離環境で実行し、原本には一切触らない**。
+     2. **成果物返却**: 訂正版は実行確認済みの成果物（`artifacts/executed/<name>.ipynb`＋検証結果 JSON＋生成ファイル）として返却する。
+     3. **明示的・非破壊書き戻し**: 利用者の `notebooks/` への書き戻しは、明示オプション（`--publish-to <dir>`）が指定された場合のみ、**非破壊**（既存ファイルを上書きせず、別ディレクトリまたは衝突回避名で配置）で行う。
+   * **CLI セッション型操作との親和性**: 利用者ノートブックの訂正では、前半セルのデータ読み込み・前処理を維持したまま「エラーの出たセルを書き換え、直したセルから先だけ再実行する」ワークフローが最も自然であり、第 5.3 章の CLI セッション型操作を Phase 1 から導入する直接の動機となる。
+
+### 5.2 連携インターフェースの決定
 
 | 候補 | 概要 | 長所 | 短所 | 適性 |
 |---|---|---|---|---|
-| **CLI（JSON stdout）** | `jbox-agent run <nb.ipynb> --json` 等のワンショットコマンド。 | ・ポート・認証・常駐デーモン不要<br>・プロセス終了＝完全クリーンアップ<br>・Hermes のコマンド実行ツール・CI・手動デバッグすべてから即利用可能 | ・毎回ブラウザ＋Pyodide のコールドスタートが発生（10〜20 秒級） | **中核基盤として最適** |
-| **MCP サーバ（stdio）** | Model Context Protocol で `sandbox_run_notebook` 等の構造化ツールを提供。内部は CLI／共通コアを呼ぶ。 | ・Hermes 等の MCP 対応エージェントが引数スキーマ・エラー構造をネイティブ認識<br>・`stdio` ならポート開放・CSRF リスクがゼロ<br>・ツール単位の承認・監査がしやすい | ・MCP クライアント前提（素のシェルや CI からは呼びにくい） | **Hermes 向け一次表面として最適** |
-| **ローカル HTTP API** | 常駐サーバが `POST /api/v1/runs` 等を提供。 | ・ウォームプール（事前起動済み隔離ブラウザ）で低レイテンシ化が可能<br>・非同期ポーリング／キャンセルが容易 | ・デーモン死活管理、Bearer 認証、CORS/CSRF 防御など運用・セキュリティ複雑度が増す | **将来の高速化フェーズ向け** |
+| **CLI（バッチ `run` + セル粒度 `session`、JSON stdout）** | `jbox-agent run <nb.ipynb> --json` および `jbox-agent session start/set-cell/run-cell/exec/close`。 | ・外部公開ポート不要（セッションは UDS `0600` のみ）<br>・バッチ実行はプロセス終了＝完全クリーンアップ、セッション実行はカーネル状態維持で高速反復<br>・Hermes のコマンド実行ツール・CI・手動デバッグすべてから即利用可能 | ・バッチ実行は毎回コールドスタート（10〜20 秒級）<br>・セッション実行は TTL・プロセス回収設計が必要 | **中核基盤として採用（Phase 1）** |
+| **MCP サーバ（stdio）** | Model Context Protocol でバッチ型ツール（`sandbox_run_notebook` 等）を提供。内部は CLI／共通コアを呼ぶ。 | ・Hermes 等の MCP 対応エージェントが引数スキーマ・エラー構造をネイティブ認識<br>・`stdio` ならポート開放・CSRF リスクがゼロ<br>・ツール単位の承認・監査がしやすい | ・MCP クライアント前提（素のシェルや CI からは呼びにくい） | **Hermes 向け一次表面として採用（Phase 2）** |
+| **ローカル HTTP API** | 常駐サーバが `POST /api/v1/runs` 等を提供。 | ・ウォームプール（事前起動済み隔離ブラウザ）で低レイテンシ化が可能<br>・非同期ポーリング／キャンセルが容易 | ・デーモン死活管理、Bearer 認証、CORS/CSRF 防御など運用・セキュリティ複雑度が増す | **保留（将来の高速化フェーズ向け）** |
 
-#### 推奨: 「コア CLI + 薄い MCP (stdio) ラッパー」の二段構え
+#### 決定構成: 「コア CLI（バッチ＋Phase 1 セッション） + 薄い MCP (stdio) バッチラッパー」
 
-1. **コア表面 = CLI（確定的な JSON 入出力契約）**: すべてのロジック（隔離ディレクトリ作成、Rust サーバ起動、Playwright 実行、結果集計、クリーンアップ）を CLI コマンドに集約する。
-2. **Hermes 向け表面 = MCP (stdio) サーバ**: コアを呼び出す薄いラッパーとして実装する。公開ツールは最小限（`sandbox_run_notebook`, `sandbox_list_capabilities`, `sandbox_read_artifact`）に絞る。
-3. **HTTP API の留保**: 1 回の検証に 15〜25 秒かかるコールドスタートが実運用で明確なボトルネックになるまでは常駐 HTTP サーバを建てない。必要になった時点で同一の `RunRequest` / `RunResult` スキーマで拡張する。
+1. **コア表面 = CLI（確定的な JSON 入出力契約、Phase 1）**: バッチ一括実行（`run`）とセル粒度セッション操作（`session *`）のすべてのロジックを CLI に集約する。
+2. **Hermes 向け表面 = MCP (stdio) サーバ（Phase 2）**: コアを呼び出す薄いラッパーとして実装する。MCP 公開ツールは決定 #8 の通り、まず**バッチ Run 型**（`sandbox_run_notebook`, `sandbox_list_capabilities`, `sandbox_read_artifact`）に絞って安定化させ、セル粒度セッションツールの MCP 露出は Phase 2 後半〜Phase 3 の任意拡張とする。
+3. **HTTP API の留保**: 外部エージェント向けの常駐 HTTP サーバは建てない。
 
-### 5.2 利用者の既存資産（BlackClaw / HermesBot、Discord 指示系統、i-cag）との接続点と整理
+### 5.3 Phase 1 CLI セッション契約と実装方式（決定）
+
+#### 1. CLI セッション操作の契約
+
+| コマンド | 入力 | 動作・出力（JSON） |
+|---|---|---|
+| `jbox-agent session start <nb.ipynb> [--input <file>...] [--ttl-idle 900] [--ttl-max 3600]` | 入力 `.ipynb`（読み取り専用コピー）、任意のデータファイル、TTL・エンジン設定 | 隔離 `EJS_DATA_DIR`・Rust サーバ・ヘッドレスブラウザ・専用ランナーデーモンを起動し、ノートブックを開いてプリロード完了まで待機。`session_id`、初期セル一覧（`index`, `cell_id`, `cell_type`）、ソケット状態、TTL 期限を返す。 |
+| `jbox-agent session get-cells <session_id>` | `session_id` | 現在のノートブックのセル一覧（`index`, `cell_id`, `cell_type`, `source`, `execution_count`, 最終ステータス）を返す。 |
+| `jbox-agent session set-cell <session_id> (--index N \| --cell-id ID) (--source TEXT \| --source-file PATH)` | 対象セル指定、差し替えソース | 隔離ノートブック上の対象セルのソースを差し替える（原本には一切触れない）。訂正前後のハッシュ／差分メタデータを返す。 |
+| `jbox-agent session run-cell <session_id> (--index N \| --cell-id ID \| --from-index N \| --from-cell-id ID) [--stop-on-error]` | 対象セルまたは開始セル指定 | 現在のカーネル状態を維持したまま指定セル（または指定セル以降すべて）を順番に実行し、セル単位の構造化結果（`stdout`, `stderr`, `rich_outputs`, `error`, `duration_ms`）を返す。 |
+| `jbox-agent session exec <session_id> (--code TEXT \| --code-file PATH)` | 任意の Python コード文字列 | ノートブックのセル配列を変更せずに、現在のカーネル状態上でアドホックなコード文字列（変数確認・型検査等）を実行し、構造化結果を返す。 |
+| `jbox-agent session close <session_id> [--publish-to <dir>]` | `session_id`、任意の非破壊書き戻し先 | 明示的に MEMFS→Host 同期および `context.save()` を完了し、実行済み `.ipynb`・生成ファイル差分・最終検証レポートを `artifacts/` へ確定（`--publish-to` 指定時は非破壊配置）したうえで、全プロセス・ソケット・一時作業ディレクトリを破棄する。 |
+| `jbox-agent session list` / `session gc` | なし | アクティブセッション一覧（PID・残り TTL・対象ノートブック）の表示、および異常終了で残った孤立セッションの強制回収。 |
+
+#### 2. セッション状態の継続範囲・TTL・上限・後片付け仕様
+
+* **状態の継続範囲**:
+  * 同一セッション内では、Pyodide カーネルの Python 名前空間（定義済み変数・関数・`import` 済みモジュール）、Pyodide MEMFS 上のファイル、`execution_count`、および開いている隔離ノートブックモデル（`set-cell` による訂正内容を含む）が継続する。
+  * 別セッションおよびバッチ `run` とはプロセス・メモリ・FS のすべてを完全分離し、状態を一切共有しない。
+  * セルタイムアウト・ブラウザクラッシュ・カーネル致命異常が発生した場合、曖昧な状態を継続させずセッションを `terminated` として破棄し、明確なエラーコードと再開始ガイダンスを返す。
+* **TTL（二段タイムアウト）**:
+  * **アイドル TTL**: 既定 **15 分（900 秒）**（最終コマンド完了からの無通信時間、設定可）。
+  * **絶対 TTL（最大寿命）**: 既定 **60 分（3,600 秒）**（`session start` からの経過時間、設定可）。
+  * いずれかに到達するとランナーデーモンが自動的に終了・後片付けを実行する。
+* **同時セッション数上限**:
+  * 既定 **`max_sessions = 2`**。バッチ `run` と合算した総同時サンドボックス数 **`max_concurrency = 2`** の枠内でスロットロックにより制御し、上限超過時は即時エラー（`ERR_CONCURRENCY_LIMIT`）を返してメモリ枯渇を防ぐ。
+* **終了時の後片付け**:
+  * 明示 `close`・TTL 満了・`SIGTERM`/`SIGINT`・タイムアウト強制終了のいずれの経路でも、①ヘッドレスブラウザ（`browser.close()` → 猶予 3 秒後にプロセスグループへ `SIGKILL`）、②紐づく `EJS_SERVER_ONLY=1` Rust サーバプロセス、③通信ソケットファイルおよびセッションロックファイル、④隔離一時ディレクトリ `data/` を確実に破棄する。確定済み `artifacts/` は指定出力先（または TTL 清掃対象のランタイム成果物ディレクトリ）へ保持する。
+
+#### 3. セッション実装方式の比較と決定（新規設計判断 #9）
+
+##### (1) セッション保持プロセス（ランナーデーモン）の持ち方: 1 セッション = 1 専用デーモン
+
+`session start` がセッション専用の常駐ワーカープロセス（`start_new_session=True` で独立プロセスグループ化）を起動し、そのプロセスが自身の `EJS_SERVER_ONLY=1` Rust サーバと Playwright ヘッドレスブラウザを直接所有する構成を採用する。単一の中央常駐デーモンで全セッションを束ねる方式に比べ、以下の利点がある。
+
+* **故障隔離が完全**: 1 セッションの無限ループ・ブラウザ OOM・`SIGKILL` が他のセッションやバッチ `run` を巻き込まない。
+* **無常駐原則**: アクティブセッションが 0 件のときはバックグラウンドプロセスも 0 件であり、OS 起動時のデーモン管理が不要。
+* **回収の単純さ**: デーモン終了＝当該セッションのブラウザ・Rust サーバ・ソケットの一括消滅となる。
+
+##### (2) CLI ⇔ セッションデーモン間の通信チャネル比較と決定
+
+| 候補 | 概要 | STRICT の精神（ポート非開放） | 実装の単純さ | 異常終了時の回収 | 判定 |
+|---|---|---|---|---|---|
+| **(a) Unix ドメインソケット（UDS）上の JSON-lines（NDJSON）** | `<runtime_dir>/<short_id>.sock`（ディレクトリ `0700`・ソケット `0600`）で 1 行 1 JSON の要求／応答をやり取りする。 | **最高**: TCP ポートを一切開かない。OS カーネルのファイル権限で同一ユーザ以外を完全遮断し、ブラウザからの CSRF/SSRF・DNS Rebinding 経路が構造的にゼロ。 | **最高**: Python 標準ライブラリ `asyncio.start_unix_server` / `open_unix_connection` のみで外部依存ゼロ。双方向・逐次排他（1 セッション内 1 リクエスト直列化）・フレーミングが極めて簡潔。 | **高**: デーモン内 TTL タイマー＋子プロセスグループ掃討＋次回起動時/`gc` での PID 生存確認・`flock` による stale socket 自動回収が容易。 | **採用（Phase 1 決定）** |
+| **(b) `127.0.0.1` ローカル HTTP + 起動ごとトークン** | 一時 TCP ポートへ HTTP サーバを立て、起動ごとに生成した Bearer トークンを状態ファイル経由で渡す。 | **中**: ループバック限定＋トークンでも不要な TCP リッスン面が増え、CORS/Host 検証・トークンファイル保護の実装と監査が必要。 | **中**: HTTP サーバ層・認証ミドルウェア・ヘッダ検証の実装量が増える。 | **中〜高**: ポート解放は OS 任せだが、トークン・状態ファイルの残骸管理が必要。 | 不採用（将来 Windows 対応時の候補） |
+| **(c) 状態ファイル + 名前付きパイプ（FIFO）** | リクエスト用・応答用 FIFO と JSON 状態ファイルを組み合わせて通信する。 | **高**: TCP ポートを開かない。 | **低**: FIFO は単方向のため送受信 2 本管理・クライアント途中切断時の `SIGPIPE`/EOF ブロック・複数呼び出しの競合制御が煩雑で壊れやすい。 | **低**: 孤立 FIFO でクライアントが永久ブロックする事故が起きやすい。 | 不採用 |
+
+##### (3) 異常終了回収と将来クロスプラットフォーム方針
+
+* **ソケットパス長対策**: Linux の `AF_UNIX`（`sun_path` 108 バイト上限）を避けるため、ソケットは `$XDG_RUNTIME_DIR/jbox-agent/<short_id>.sock`（未設定時は `/tmp/jbox-agent-<uid>/<short_id>.sock`、必ずモード `0700` で作成・所有者検証）へ配置する。
+* **異常終了・孤立リソース回収**:
+  1. デーモン起動時にセッションロックファイルへ排他ロック（`fcntl.flock`）を取得し、`pid`・`started_at`・`child_pids`・`workdir`・`socket_path` をメタデータ JSON へ記録する。
+  2. デーモンはアイドル TTL・絶対 TTL に加え、任意オプション `--watch-pid <pid>` 指定時は親プロセスの終了（`kill(parent_pid, 0)` 失敗）を検知して自動終了する。
+  3. 強制終了（`SIGKILL` 等）でデーモンが異常終了した場合でも、後続の `session start` / `session list` / `session gc` がロック解放・PID 不在を検知し、残存子プロセス・孤立ソケット・一時 `data/` を自動回収する。
+* **Windows 対応（将来課題）**: Phase 1 の実行環境は Linux（および macOS 等の POSIX）を対象とし、Windows ネイティブ対応は Phase 1 の必須条件としない。ただし CLI とデーモン間の通信層は `SessionTransport` 抽象インターフェースとして分離しておき、将来 Windows 対応が必要になった際に **Windows Named Pipe** または **`127.0.0.1` + ランダム Bearer トークン（CORS 全面禁止・Host 厳格検証）** へ差し替えられる設計とする。
+
+### 5.4 利用者の既存資産（BlackClaw / HermesBot、Discord 指示系統、i-cag）との接続点と整理
 
 > [!NOTE]
 > **事実と推測の境界明示**: 本リポジトリ（`jupyter-sandbox`）内に `BlackClaw`、`HermesBot`、`i-cag` のソースコードや仕様書は存在しない（リポジトリ全体検索で確認済み）。以下の整理は、設計ブリーフで示された事実（「Hermes Agent 相当が利用者の環境で BlackClaw / HermesBot として Discord 経由の指示系統で動いている」「既存資産として i-cag がある」）を前提とした**アーキテクチャ上の接続設計と責務切り分けの提案**であり、既存資産側の正確な内部仕様・プロトコルは実装着手前に利用者側で確認する必要がある。
@@ -470,34 +586,47 @@ sequenceDiagram
   * `stress_text` + 後続マーカーセルが **30 秒以内** に完走し、切り詰め通知が出力され、マーカーセルの出力が確認できること。
   * 既存回帰テストが **100% PASS** すること。
 
-### Phase 1: 最小実証 PoC（単発ヘッドレス実行 CLI）
+### Phase 1: 最小実証 PoC（バッチ＋セッション型ヘッドレス実行 CLI と公式ドキュメント整備）
 
-* **目的**: UI DOM 操作なしで「入力 `.ipynb` → 隔離 Pyodide 実行 → 構造化 JSON + 実行済み `.ipynb` + 生成ファイル」の一気通貫を実証する。
+* **目的**: UI DOM 操作なしで「入力 `.ipynb` → 隔離 Pyodide 実行 → 構造化 JSON + 実行済み `.ipynb` + 生成ファイル」の一気通貫、**CLI セル粒度セッション操作による利用者ノートブック訂正フロー**、および**機械可読な公式ドキュメント整備**を確立する。
 * **主な作業**:
-  1. JupyterLab 内に最小の非 UI 実行ブリッジ（方式 2-B: `docManager` / `sessionContext` / `kernel.requestExecute` + 明示的 `_sandbox_push_memfs_files()` 完了待ち + `context.save()`）を追加。
-  2. 独立したランナー CLI（Python + Playwright 推奨）を実装: 一時 `EJS_DATA_DIR` 作成 → `EJS_SERVER_ONLY=1` 起動 → Playwright 起動（`context.route` 許可リスト遮断＋`popup` 拒否）→ ブリッジ経由実行 → `RunResult` JSON と `artifacts/` 生成 → プロセス強制終了・後始末。
+  1. **実行ブリッジ拡張とプリロード完了同期**:
+     * 新規パッケージ `packages/agent-bridge-extension`（方式 2-B、オプトイン有効化: `docManager` / `sessionContext` / セル参照・差し替え / `kernel.requestExecute` + 明示的 `_sandbox_push_memfs_files()` 完了待ち + `context.save()`）を実装し、`package.json`・`jupyter_lite_config.json` へ統合。
+     * `packages/preload-extension` に `window.__JBOX_PRELOAD__`（`waitForPreload(sessionId)` Promise と `jbox:preload-complete` CustomEvent）を追加し、トースト監視を廃止。
+  2. **ランナー CLI（Python + Playwright、`uv` 管理）の実装**:
+     * **バッチ実行 (`run`, `capabilities`)**: 一時 `EJS_DATA_DIR` 作成（入力コピー・原本不干渉）→ `EJS_SERVER_ONLY=1` 起動 → Playwright 起動（`context.route` 許可リスト遮断＋`popup` 拒否、`webkit`/`chromium` 切替可）→ ブリッジ経由実行 → `RunResult` JSON と `artifacts/` 生成（`--publish-to` 明示時のみ非破壊配置）→ プロセス強制終了・後始末。
+     * **セル粒度セッション操作 (`session start / get-cells / set-cell / run-cell / exec / close / list / gc`)**: 1 セッション = 1 専用ランナーデーモン + Unix ドメインソケット（`0600`）上の JSON-lines（第 5.3 章）。アイドル／絶対 TTL、同時セッション数上限、異常終了回収を実装。
+  3. **正式成果物ドキュメントの作成（Phase 1 必須成果物）**:
+     * **API ドキュメント**（例: `docs/agent-lane/api-reference.md`）: Runner CLI の全コマンド体系（バッチ＋セッション）、セッション契約（状態継続範囲・TTL・同時上限・後片付け）、`RunResult` およびセッション応答 JSON スキーマ、エラーコード一覧と上限仕様（タイムアウト・3 層 stdout/stderr・`.ipynb`・JSON 切り詰め）。
+     * **エージェント向けガイド（スキル的ドキュメント）**（例: `docs/agent-lane/agent-guide.md`）: 生成→実行→自己修正→検証のループ手順、利用者ノートブック訂正用途のセッション手順（コピー実行→エラー特定→`set-cell`→訂正セル以降の再実行→`close`）、禁止事項（原本や利用者 `notebooks/` への直接書き込み、サンドボックス内からの外部通信・`pip` 試行、無制限 `print` 等）。
 * **検証方法**:
-  1. 同梱サンプル 5 本（`welcome.ipynb`, `01`〜`04`）を CLI で一括実行。
+  1. 同梱サンプル 5 本（`welcome.ipynb`, `01`〜`04`）を CLI バッチ（`run`）で一括実行。
   2. 意図的エラーノートブック（`ZeroDivisionError`, `ImportError`）の実行。
   3. 外部通信試行ノートブック（`pyfetch("https://example.com")`）の実行。
   4. 無限ループノートブック（`while True: pass`）のタイムアウト回収テスト。
   5. `stress_text` ノートブックの実行。
   6. 日本語グラフ生成ノートブック（`02_japanese_graph.ipynb` 相当）の PNG/SVG artifact 抽出確認。
+  7. **CLI セッション操作テスト**: `session start` → セル実行（変数定義）→ 後続セル／`exec` で変数継続確認 → `set-cell` でセル訂正 → 訂正セル以降の再実行 → `session close` で成果物確定・後片付け、および短縮 TTL 満了・強制終了時の孤立プロセス／ソケット回収確認。
+  8. **利用者ノートブック訂正フローテスト**: エラーを含む利用者ノートブックに対し、コピー実行でエラー検出 → `set-cell` で訂正 → 再実行合格 → 成果物返却までを通し、原本の SHA-256・mtime が一切変化していないこと、および `--publish-to` が既存ファイルを上書きせず非破壊であることを確認。
+  9. **ドキュメント整合検証**: API ドキュメント記載のコマンド例・JSON スキーマ・エラーコードが実 CLI の出力と一致し、エージェント向けガイドに生成・訂正手順と禁止事項が網羅されていることを確認。
 * **合格条件**:
   * サンプル 5 本すべて `status == "succeeded"`、実行済み `.ipynb` に出力が保存され、`sample_sales.csv` / `sample_memo.txt` が `artifacts[]` に検出されること。
   * エラーノートブックで `status == "cell_error"` と構造化 `ename` / `evalue` / `traceback_clean` が返ること。
   * 外部通信試行が成立 0 件で遮断され、`policy_audit.blocked_requests_count >= 1` として記録されること。
   * 無限ループがタイムアウト＋5 秒以内に回収され、残存ブラウザ／Rust サーバプロセスが 0 であること。
-  * 利用者の既存データディレクトリが 1 バイトも変更されないこと。
+  * **CLI セッション操作の一連（開始→セル実行→訂正→再実行→終了）が通り**、セッション内でカーネル状態が継続し、終了後・TTL 満了後に残存ブラウザ／Rust サーバ／ソケット／一時作業ディレクトリが 0 であること。
+  * **訂正フロー**: エラーを含む利用者ノートブック → コピー実行でエラー検出 → セル訂正 → 再実行で合格 → 成果物返却、かつ**原本が無変更（SHA-256 一致・mtime 無変更）**であること（`--publish-to` 指定時も非破壊であること）。
+  * 利用者の既存データディレクトリが（明示 `--publish-to` 以外で）1 バイトも変更されないこと。
+  * **公式ドキュメント合格条件**: API ドキュメントおよびエージェント向けガイドが正式成果物として作成され、実 CLI のコマンド・スキーマ・エラーコード・上限仕様と矛盾がないこと（第 9 章で指摘した Colab MCP の弱点＝文書化不足を構造的に回避する品質ゲート）。
 
 ### Phase 2: 実用化（MCP 接続・並列分離・受け渡し整備）
 
 * **目的**: Hermes（BlackClaw / HermesBot）から実運用ツールとして安全・安定に呼び出せる状態にする。
 * **主な作業**:
-  1. Phase 1 CLI を包む **MCP サーバ（stdio）**（`sandbox_run_notebook`, `sandbox_list_capabilities`, `sandbox_read_artifact`）を実装。
-  2. 同時実行セマフォ（既定 `max_concurrency = 2`）、一時ディレクトリ TTL 自動清掃、第 2 層（`.ipynb` 20 MiB 上限）・第 3 層（JSON トークン節約切り詰め）を完成。
+  1. Phase 1 CLI を包む **MCP サーバ（stdio）**（バッチ Run 型先行: `sandbox_run_notebook`, `sandbox_list_capabilities`, `sandbox_read_artifact`）を実装。
+  2. 同時実行セマフォ（既定 `max_concurrency = 2`、Run と Session の合算制御）、一時ディレクトリ TTL 自動清掃、第 2 層（`.ipynb` 20 MiB 上限）・第 3 層（JSON トークン節約切り詰め）を完成。
   3. `preload-extension` の MEMFS 同期におけるサブディレクトリ対応または明示的警告の整備。
-  4. 検証済み成果物の安全な受け渡しオプション（`--publish-to` 非破壊配置）を追加。
+  4. MCP / Discord ワークフロー向けの安全な受け渡し（非破壊 `--publish-to` 連携およびプレビュー画像添付手順）を整備し、API ドキュメント・エージェント向けガイドを MCP 対応版へ更新。
 * **検証方法**:
   * MCP クライアント（または Hermes テスト接続）から「草案生成 → 意図的エラー → 自己修正 → 再実行合格 → 実行済み `.ipynb` とグラフ画像取得」の E2E ループを実行。
   * 3 本の異なるノートブック（同名ファイル生成を含む）を並列実行し、相互非干渉を確認。
@@ -521,20 +650,22 @@ sequenceDiagram
 
 ---
 
-## 7. 判断分岐（利用者の意思決定が必要な事項）
+## 7. 決定事項（承認済みアーキテクチャ判断）
 
-実装に着手する前、または Phase 移行時に利用者の判断を求める分岐を以下にまとめる。
+2026-12-05 に利用者（のぶひこ）により初版の判断分岐 #1〜#8 が推奨どおり承認された（#8 は CLI セル粒度セッションの Phase 1 導入へ修正）。あわせて本改訂で新規設計判断 #9・#10 を確定し、以下の 10 項目を実装の基準となる **決定事項** とする。
 
-| # | 判断分岐 | 選択肢 | 推奨 | 推奨理由 |
+| # | 判断項目 | 決定内容 | 状態 | 決定理由・補足 |
 |---|---|---|---|---|
-| **1** | **Phase 1 の実行エンジン方式** | **A**: 方式 2-B（JupyterLab サービス API 直接駆動）で開始し、必要時に方式 2-A（軽量 UI レス HTML）へ移行<br>**B**: 最初から方式 2-A を新規構築 | **A** | `jupyterlite-pyodide-kernel 0.8.5`・IPython・`piplite`・`preload-extension` の挙動をデスクトップ版と 100% 一致させたまま最小工数で PoC に到達できる。API 契約を分離しておけば後から 2-A へ差し替え可能。 |
-| **2** | **ランナーの実装言語・配置** | **A**: リポジトリ内の独立ツール（Python + Playwright、`uv` 管理）<br>**B**: Node.js (TypeScript) + Playwright<br>**C**: `src-tauri/` Rust バイナリへサブコマンド統合 | **A** | 既存の `tests/e2e/*.py`・`pyproject.toml`/`uv`・MCP Python SDK と資産が統一され、デスクトップ配布バイナリ (`src-tauri/`) を肥大化させない。 |
-| **3** | **既定のヘッドレスブラウザ** | **A**: Playwright WebKit 固定<br>**B**: Playwright Chromium 固定<br>**C**: 設定切替可能（CI・基本検証は WebKit、Windows WebView2 互換確認で Chromium 併用） | **C** | 既存 E2E (`tests/e2e/`) と CI 資産を活かしつつ、Windows 利用者向けの WebView2 (Chromium) 系挙動差異も検証できる。 |
-| **4** | **連携表面の優先順位** | **A**: コア CLI 先行 → 薄い MCP (stdio) 追加（HTTP は保留）<br>**B**: 最初から常駐 HTTP API を構築<br>**C**: MCP のみ実装 | **A** | CLI があれば CI・単体テスト・シェル系エージェントから即座に検証でき、その上に MCP (stdio) を被せるだけで Hermes 連携とセキュリティ（ポート非開放）を両立できる。 |
-| **5** | **検証済みノートブックの受け渡し方法** | **A**: 指定出力先（artifacts）への返却のみを既定とし、JupyterSandbox の `notebooks/` への書き込みは明示オプション（`--publish-to`）限定<br>**B**: 実行成功したら自動的に利用者の `notebooks/` へ保存する | **A** | 暗黙のファイル書き込みによる利用者フォルダ汚染を防ぎつつ、Discord 添付型とローカル直接引き渡し型の両方に対応できる。 |
-| **6** | **将来の 2 バリアント化（STRICT / CONFIGURABLE）との関係** | **A**: エージェントレーンは常に STRICT 固定（外部データ取得はエージェント側で実施し、静的ファイルとして渡す）<br>**B**: CONFIGURABLE バリアントで外部通信ありのノートブック自動実行も許可する | **A** | LLM 生成コードの自動実行は人間実行以上にプロンプトインジェクションによる情報漏洩リスクが高いため、サンドボックス内部の通信遮断は常に維持すべきである。 |
-| **7** | **既存資産（BlackClaw / HermesBot / i-cag）との具体的な接続仕様** | **A**: MCP (stdio) ツールとして登録<br>**B**: CLI スキルとして登録<br>**C**: 既存資産側の独自プロトコルに合わせてアダプタを別途書く | **A（次点 B）** | 既存資産側の MCP 対応状況に依存するため、実環境の確認結果に応じて A または B を選択する（コア CLI 設計にしておけばどちらにも即対応可能）。 |
-| **8** | **MCP ツール粒度（バッチ Run 型 vs セル粒度セッション型）** | **A**: Phase 1/2 はバッチ型（`sandbox_run_notebook`）に集中し、セル粒度ツール（`cell_id` 指定 CRUD＋単体実行、第 9 章参照）は Phase 2 後半〜Phase 3 の任意拡張とする<br>**B**: 最初から隔離セッション常駐＋セル粒度ツール群を主軸にする | **A** | バッチ型は「1 Run = 1 完全隔離・終了時即破棄」と整合し実装・障害回復が単純。セル粒度の段階編集は長いノートブックでの反復コストを下げる価値があるが、セッション寿命管理とクライアント対応（静的 vs 動的登録）の複雑さが増すため段階導入が妥当。 |
+| **1** | **Phase 1 の実行エンジン方式** | **方式 2-B（JupyterLab サービス API 直接駆動）で開始**し、必要時に方式 2-A（軽量 UI レス HTML）へ移行 | 承認確定 (2026-12-05) | `jupyterlite-pyodide-kernel 0.8.5`・IPython・`piplite`・`preload-extension` の挙動をデスクトップ版と 100% 一致させたまま最小工数で PoC に到達できる。API 契約を分離しておけば後から 2-A へ差し替え可能。 |
+| **2** | **ランナーの実装言語・配置** | **リポジトリ内の独立ツール（Python + Playwright、`uv` 管理）** | 承認確定 (2026-12-05) | 既存の `tests/e2e/*.py`・`pyproject.toml`/`uv`・MCP Python SDK と資産が統一され、デスクトップ配布バイナリ (`src-tauri/`) を肥大化させない。 |
+| **3** | **既定のヘッドレスブラウザ** | **設定切替可能**（CI・基本検証は WebKit、Windows WebView2 互換確認で Chromium 併用） | 承認確定 (2026-12-05) | 既存 E2E (`tests/e2e/`) と CI 資産を活かしつつ、Windows 利用者向けの WebView2 (Chromium) 系挙動差異も検証できる。 |
+| **4** | **連携表面の優先順位** | **コア CLI 先行（Phase 1）→ 薄い MCP (stdio) 追加（Phase 2）**（HTTP は保留） | 承認確定 (2026-12-05) | CLI があれば CI・単体テスト・シェル系エージェントから即座に検証でき、その上に MCP (stdio) を被せるだけで Hermes 連携とセキュリティ（ポート非開放）を両立できる。 |
+| **5** | **検証済みノートブックの受け渡し方法** | **成果物（artifacts）返却を既定とし、原本不干渉・`notebooks/` 書き戻しは明示 `--publish-to` のみ非破壊** | 承認確定 (2026-12-05) | 暗黙のファイル書き込みによる利用者フォルダ汚染・原本破壊を防ぎつつ、生成用途・訂正用途・Discord 添付型・ローカル引き渡し型のすべてに安全に対応できる。 |
+| **6** | **将来の 2 バリアント化（STRICT / CONFIGURABLE）との関係** | **エージェントレーンは常に STRICT 固定**（外部データ取得はエージェント側で実施し、静的ファイルとして渡す） | 承認確定 (2026-12-05) | LLM 生成コードの自動実行は人間実行以上にプロンプトインジェクションによる情報漏洩リスクが高いため、サンドボックス内部の通信遮断は常に維持する。 |
+| **7** | **既存資産（BlackClaw / HermesBot / i-cag）との接続仕様** | **MCP (stdio) ツール登録を第一候補（次点 CLI スキル登録）** | 承認確定 (2026-12-05) | 既存資産側の MCP 対応状況に応じて A または B を選択する（コア CLI 設計によりどちらにも即対応可能）。 |
+| **8** | **ツール粒度（バッチ Run 型 vs セル粒度セッション型）** | **MCP はバッチ Run 型（`sandbox_run_notebook`）先行のまま、CLI にはセル粒度セッション型操作を Phase 1 から導入**（MCP へのセル粒度展開は Phase 2 後半〜3 の任意拡張） | 承認＋修正確定 (2026-12-05) | 利用者ノートブックの訂正用途では「直したセルから先の再実行」が自然であり、CLI セッションで Phase 1 から実用価値を確保する。一方、MCP 表面は動的登録・クライアント差異の複雑さを避けてバッチ型で先に安定化させる。 |
+| **9** | **Phase 1 CLI セッションの実装方式** | **1 セッション = 1 専用ランナーデーモン ＋ Unix ドメインソケット（`0600`）上の JSON-lines（NDJSON）**（Windows 対応は将来課題） | 新規決定 (2026-12-05) | TCP ポートを一切開かない STRICT 精神、標準ライブラリのみでの実装単純さ、セッション単位の故障隔離と TTL・異常終了時の確実回収を両立する（第 5.3 章）。 |
+| **10** | **方式 2-B 実行ブリッジのパッケージングとプリロード同期** | **新規パッケージ `packages/agent-bridge-extension` として分離（オプトイン有効化）**＋`preload-extension` から `window.__JBOX_PRELOAD__`（Promise + CustomEvent）を公開 | 新規決定 (2026-12-05) | `preload-extension` の単一責務・デスクトップ安定性を守り、DOM トースト依存を排除しつつ、デスクトップ同梱時の露出と影響を実質ゼロに抑える（第 2.3 章）。 |
 
 ---
 
@@ -598,22 +729,22 @@ sequenceDiagram
 1. **「操作されるノートブックそのものが成果物」というモデル**
    * 単なるコード片やテキスト回答ではなく、利用者がそのまま開いて再現・手動編集へ引き継げる `.ipynb` を第一級成果物とする思想は、本製品のゴール（「実行確認済みノートブックを利用者に渡す」）と完全に合致する。本設計ではこれを「実行済み `.ipynb`（出力・グラフ埋め込み済み）＋生成ファイル＋構造化検証レポート」のセットとして具体化している（第 3 章）。
 2. **ローカル stdio で動く薄い MCP ブリッジ構成**
-   * `uvx` 等でローカルに stdio の MCP サーバを軽く立てる構成は、ポート開放・認証トークン・CORS/CSRF の問題を根本回避できる点で合理的である。本設計の第 5.1 章で採用した「コア CLI + 薄い MCP (stdio) ラッパー」の裏付けとなる。
-3. **セル粒度のツール面（安定した `cell_id` と CRUD＋単体実行）**
-   * Phase 1/2 の基本であるバッチ実行（`sandbox_run_notebook`）は完全隔離と相性が良い一方、セル数の多いノートブックで末尾の 1 セルだけ修正・再実行したい場合に毎回プリロードからやり直すオーバーヘッドが生じる。
-   * 将来拡張（Phase 2 後半〜Phase 3 オプション、第 7 章 分岐 8）として、**隔離ヘッドレスセッションを明示的に開閉する方式**（`sandbox_open_session` / `sandbox_close_session`）の上に、Colab MCP に倣った安定した `cell_id`（nbformat 4.5 標準 `cell.id`）ベースのセル粒度ツール（`get_cells`, `add_code_cell`, `add_markdown_cell`, `update_cell`, `delete_cell`, `move_cell`, `run_code_cell`）を併設する価値がある。
-   * ただし、このセッション型でも実行実体は必ず隔離ヘッドレス環境とし、タイムアウト TTL による自動破棄と同時セッション数上限を強制する。
+   * `uvx` 等でローカルに stdio の MCP サーバを軽く立てる構成は、ポート開放・認証トークン・CORS/CSRF の問題を根本回避できる点で合理的である。本設計の第 5.2 章で採用した「コア CLI + 薄い MCP (stdio) ラッパー」の裏付けとなる。
+3. **セル粒度の操作面（安定した `cell_id` と編集・単体／範囲実行）**
+   * バッチ実行（`run` / `sandbox_run_notebook`）は完全隔離と相性が良い一方、利用者が作成したセル数の多いノートブックで途中の 1 セルだけ訂正し、直したセルから先を再実行したい場合に毎回コールドスタートからやり直すオーバーヘッドが生じる。
+   * 本設計では決定 #8（第 7 章）の通り、**まず CLI において Phase 1 から隔離セッション型のセル粒度操作（`session start / get-cells / set-cell / run-cell / exec / close`、`index` および nbformat 4.5 標準 `cell_id` 指定）を実装**する。一方、MCP ツール面は Phase 2 でバッチ型（`sandbox_run_notebook`）に集中し、MCP へのセル粒度セッションツール展開（`sandbox_open_session` / `sandbox_close_session` 等）は Phase 2 後半〜Phase 3 の任意拡張とする。
+   * CLI・将来 MCP のいずれでも、セッション型の実行実体は必ず隔離ヘッドレス環境とし、アイドル／絶対 TTL による自動破棄と同時セッション数上限を強制する（第 5.3 章）。
 4. **セッションライフサイクルに応じたツール解放の考え方（注意点つき）**
    * Colab MCP の `notifications/tools/list_changed` による動的登録は「セッション未確立時に無効なセル操作ツールをエージェントへ見せない」設計意図として参考になる。
-   * **取り込み時の制約（要注意）**: 動的登録は MCP クライアント側の `list_changed` 対応を要求するため、未対応クライアント（BlackClaw / HermesBot の MCP 実装状況は未確認）ではツールが使えなくなるリスクがある。したがって本製品では、**(a) 既定のバッチツール（`sandbox_run_notebook` 等）は常に静的公開** とし、**(b) 将来セル粒度セッションツールを追加する場合も静的公開＋「未接続時は `sandbox_open_session` を呼ぶこと」を明示する機械可読エラー回復ガイダンスを基本** とし、`list_changed` はクライアント対応が確認できた場合の最適化オプションに留める。
+   * **取り込み時の制約（要注意）**: 動的登録は MCP クライアント側の `list_changed` 対応を要求するため、未対応クライアント（BlackClaw / HermesBot の MCP 実装状況は未確認）ではツールが使えなくなるリスクがある。したがって本製品では、**(a) 既定のバッチツール（`sandbox_run_notebook` 等）は常に静的公開** とし、**(b) 将来セル粒度セッションツールを MCP へ追加する場合も静的公開＋「未接続時は `sandbox_open_session` を呼ぶこと」を明示する機械可読エラー回復ガイダンスを基本** とし、`list_changed` はクライアント対応が確認できた場合の最適化オプションに留める。
 
 ### 9.4 借りられない部分（意図的に採用しない設計）
 
 1. **利用者のブラウザタブへの常駐 WebSocket プロキシ（Session Proxy 方式）**
-   * **理由**: 本製品は Discord 経由等の自律バッチ検証（窓なしヘッドレス実行）を要件としており、人間がデスクトップアプリを開いて待機することを前提にできない。また窓あり Tauri WebView への相乗りは `tauri-plugin-single-instance` の競合・人間の編集中ノートブックとの衝突・セッション隔離崩壊を招く（第 2.4 章・第 8 章）。
+   * **理由**: 本製品は Discord 経由等の自律バッチ検証（窓なしヘッドレス実行）を要件としており、人間がデスクトップアプリを開いて待機することを前提にできない。また窓あり Tauri WebView への相乗りは `tauri-plugin-single-instance` の競合・人間の編集中ノートブックとの衝突・セッション隔離崩壊を招く（第 2.5 章・第 8 章）。
 2. **クラウド実行・オンライン必須・外部 `pip` インストール許容**
    * **理由**: 完全ローカル・完全オフライン・STRICT ネットワーク遮断（`docs/architecture/security-network-policy.md`）は本製品の看板であり、いかなる形でも緩められない。パッケージは同梱オフライン wheel（`wheels/`・`jupyterlite/pypi/`）の範囲内に厳格限定し、不足パッケージはオンライン取得せず `sandbox_list_capabilities` で事前にエージェントへ通知する。
 3. **文書化・上限の弱い出力形式と曖昧なエラー回復**
-   * **理由**: Colab MCP の弱点として指摘されている出力スキーマ未整備をそのまま真似ると、本製品では `docs/archive/tauri-migration/RESULTS.md` で実証された **`stdout` 洪水（~290 KB〜2.9 MB）による実行パイプライン停滞** および LLM コンテキスト溢れに直結する。本設計では第 3 章の通り、バージョン付き `RunResult` JSON スキーマ、カーネル側 `stdout`/`stderr` 上限（Phase B）を含む 3 層キャップ、切り詰めフラグ・理由・参照ファイルパス、およびエラー時の明確な構造化コード（`status` + `error.traceback_clean`）を必須仕様とする。
+   * **理由**: Colab MCP の弱点として指摘されている出力スキーマ未整備・エラー回復ガイダンス不足をそのまま真似ると、エージェントの機械処理が破綻するだけでなく、本製品では `docs/archive/tauri-migration/RESULTS.md` で実証された **`stdout` 洪水（~290 KB〜2.9 MB）による実行パイプライン停滞** および LLM コンテキスト溢れに直結する。本設計ではこの弱点の裏返しとして、第 3 章のバージョン付き `RunResult` JSON スキーマ・3 層キャップ・構造化エラーコードに加え、**API ドキュメントとエージェント向けガイド（スキル的ドキュメント）を Phase 1 の合格条件級の正式成果物として必須化**する（第 6 章 Phase 1）。
 4. **GPU 等の外部ランタイム切替（`change_runtime` 相当）**
    * **理由**: 単一のオフライン Pyodide WASM ランタイム上で動作するため対象外である（設定可能なのは `config.json` による同梱プリロードパッケージの選択と上限パラメータのみ）。
