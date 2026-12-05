@@ -24,7 +24,7 @@ generated:
 
 ## 1. ユーザーが利用できるライブラリ体系
 
-本環境では、Electron メニューバーの「**ライブラリ**」からプリロード対象のパッケージを選択・保存できます。プリロード設定が ON になっているライブラリ（デフォルト: `japanize-noto-sans-jp`, `matplotlib`, `openpyxl` など）はカーネル起動時に自動的に読み込まれるため、セル内で `piplite.install()` を呼び出すことなく、1行目から直接 `import` して利用できます。
+本環境では、アプリケーションメニューバーの「**ライブラリ**」からプリロード対象のパッケージを選択・保存できます。プリロード設定が ON になっているライブラリ（デフォルト: `japanize-noto-sans-jp`, `matplotlib`, `openpyxl` など）はカーネル起動時に自動的に読み込まれるため、セル内で `piplite.install()` を呼び出すことなく利用できます。さらに `japanize-noto-sans-jp` がプリロード対象かつ `matplotlib` が利用可能な場合、`preload-extension` がカーネル起動時に `import japanize_noto_sans_jp` および `axes.unicode_minus = False` を自動実行するため、セル側で手動 `import` を行わなくても日本語グラフ描画が有効になります。
 
 未プリロードの追加ライブラリについても、`piplite.install()` でオンデマンド読込が可能です。
 
@@ -69,7 +69,7 @@ graph TD
 > **Matplotlib の日本語描画と SVG アーキテクチャ**:
 > - Pyodide のデフォルト環境には欧文フォントのみが含まれるため、そのまま日本語を描画すると豆腐（□）になります。
 > - 同梱の **`japanize-noto-sans-jp`** は、Google Fonts の標準フォント **Noto Sans JP** を JIS第1水準＋常用漢字（約3,500字）に厳選サブセット化した**わずか 760 KB の超軽量 wheel** です（IPAex等と比べ約 80% 軽量）。
-> - インポート時に `svg.fonttype = 'none'` が自動設定されるため、SVG 描画時は文字をパス化せず、**Electron / ブラウザネイティブの美麗なフォントレンダラーに描画が委ねられます**。これにより Retina / 4K ディスプレイでも極めて美しく、拡大してもボケないベクターグラフが得られます。
+> - プリロード時に `japanize_noto_sans_jp` が自動インポートされ、`svg.fonttype = 'none'` および `axes.unicode_minus = False` が設定されます。SVG 描画時は文字をパス化せず、**WebView2 / ブラウザネイティブの美麗なフォントレンダラーに描画が委ねられます**。これにより Retina / 4K ディスプレイでも極めて美しく、拡大してもボケないベクターグラフが得られます。
 
 ### 📑 オフィスドキュメント操作（Excel・Word・PowerPoint・PDF）
 | パッケージ名 | 読込方法 | できること・用途 | 代表的な使い方 |
@@ -96,27 +96,25 @@ graph TD
 
 ### 例1: データ分析とグラフ作成（超軽量 Noto Sans JP + SVG ネイティブ描画）
 ```python
-# 1. 超軽量 Google 日本語フォントパッケージをオフラインインストール
-import piplite
-await piplite.install(['japanize-noto-sans-jp'])
+# ※ プリロード既定設定により japanize-noto-sans-jp と matplotlib は起動時に自動読込・フォント自動登録されます
+# （プリロードを無効化している場合のみ piplite.install / import japanize_noto_sans_jp が必要）
 
-# 2. グラフ表示をベクターSVG形式に設定（Electron側で超高精細・ネイティブ描画）
+# 1. グラフ表示をベクターSVG形式に設定（ネイティブフォントで超高精細描画）
 %config InlineBackend.figure_format = 'svg'
 
-# 3. パッケージをインポート（import japanize_noto_sans_jp でフォントとSVG設定が自動適用）
+# 2. パッケージをインポート
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
-import japanize_noto_sans_jp
 
-# 4. データの作成
+# 3. データの作成
 np.random.seed(42)
 df = pd.DataFrame({
     '月': [f'{i}月' for i in range(1, 13)],
     '売上': np.random.randint(100, 300, size=12)
 })
 
-# 5. グラフ描画（日本語が豆腐にならず、Electronのネイティブフォントで鮮明に表示されます）
+# 4. グラフ描画（日本語が豆腐にならず、ネイティブフォントで鮮明に表示されます）
 plt.figure(figsize=(8, 4))
 plt.bar(df['月'], df['売上'], color='steelblue')
 plt.title('月別売上推移')
@@ -175,9 +173,11 @@ print("report.pdf を生成しました")
    - Pyodide `314.0.5` ランタイム、Wasm バイナリ、標準ライブラリ、および Pure Python wheel をすべてローカルに内包。
    - 外部 CDN（jsdelivr や PyPI 等）へのネットワークリクエストは行いません。
 2. **内部 HTTP 配信サーバー (`http://127.0.0.1:<port>`)**
-   - Node.js の内部サーバー経由でセキュアに配信。
+   - Rust (`tiny_http`) 製の内部 HTTP サーバー (`src-tauri/src/server.rs`) 経由でセキュアに配信。
    - `Cross-Origin-Opener-Policy: same-origin` および `Cross-Origin-Embedder-Policy: require-corp` を付与し、`SharedArrayBuffer` による高速実行を担保。
 3. **MIME タイプの完全サポート**
    - `.wasm` (`application/wasm`)、`.whl` (`application/x-wheel+zip`)、`.mjs` (`application/javascript`) を正しく配信。
+4. **日本語フォント自動登録 (`packages/preload-extension`)**
+   - カーネル起動時の `_sandbox_auto_preload()` 内で `piplite.install` 完了後に `importlib.invalidate_caches()` を実行し、`japanize-noto-sans-jp` がインストール済みかつ `matplotlib` がインポート可能な場合は `import japanize_noto_sans_jp` と `matplotlib.rcParams["axes.unicode_minus"] = False` を自動実行します（失敗時は `try/except` によりカーネル起動を妨げません）。
 
 > 詳細なパッケージ一覧やハッシュ・ライセンス情報については [同梱 Python パッケージ一覧・ライセンスリファレンス](../references/bundled-packages.md) を参照してください。

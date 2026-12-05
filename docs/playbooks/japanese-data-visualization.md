@@ -18,7 +18,7 @@ generated:
 
 # 日本語データ可視化＆ドキュメント操作 実践コードレシピ集
 
-本環境は外部ネットワークから完全に遮断された閉空間で動作しますが、**超軽量 Google Noto Sans JP サブセット（760KB）** と **SVG による Electron ネイティブ描画** の組み合わせにより、追加の外部通信なしで極めて美麗な日本語グラフ描画やオフィス帳票処理を行えます。
+本環境は外部ネットワークから完全に遮断された閉空間で動作しますが、**超軽量 Google Noto Sans JP サブセット（760KB）** と **SVG によるネイティブ描画** の組み合わせにより、追加の外部通信なしで極めて美麗な日本語グラフ描画やオフィス帳票処理を行えます。
 
 ---
 
@@ -26,19 +26,22 @@ generated:
 
 ```mermaid
 sequenceDiagram
+    participant Preload as preload-extension
     participant NB as JupyterLite (Python)
     participant Mat as Matplotlib
     participant Noto as japanize-noto-sans-jp (760KB)
-    participant App as Electron / Chromium
+    participant App as WebView / ブラウザ
 
-    NB->>Noto: import japanize_noto_sans_jp
-    Noto->>Mat: Noto Sans JP フォント登録 (文字幅計算用)
+    Preload->>Noto: カーネル起動時に自動 import (japanize_noto_sans_jp)
+    Noto->>Mat: Noto Sans JP フォント登録 & axes.unicode_minus = False
     Noto->>Mat: svg.fonttype = 'none' 設定
     NB->>Mat: plt.plot(), plt.title('日本語')
     Mat->>NB: SVG 出力 (<text>日本語</text>)
     NB->>App: ベクターSVG レンダリング
-    App-->>NB: OS/Electron のネイティブ高品質フォントで鮮明表示！
+    App-->>NB: OS/WebView のネイティブ高品質フォントで鮮明表示！
 ```
+
+- **起動時自動登録**: プリロード既定設定（`japanize-noto-sans-jp` + `matplotlib`）が有効な場合、`preload-extension` がカーネル起動時に `japanize_noto_sans_jp` を自動 `import` するため、ノートブック内で明示的に `import japanize_noto_sans_jp` を書かなくても日本語描画とマイナス記号（`axes.unicode_minus = False`）が有効になります。
 
 - **超軽量 (760KB)**: JIS第1水準＋常用漢字（計3,584字）を厳選サブセット化し、高速なロードを実現。
 - **SVG ネイティブ描画**: 文字をパス（アウトライン）に変換せず `<text>` タグとして出力するため、Retina / 4K ディスプレイでも拡大縮小で一切ボケません。
@@ -54,14 +57,14 @@ sequenceDiagram
 
 ```python
 # 1. SVG 描画設定（超高精細・ネイティブレンダリング）
-# ※ プリロード機能により japanize-noto-sans-jp や matplotlib は自動読み込み済のため piplite.install は不要です
+# ※ プリロード機能により japanize-noto-sans-jp / matplotlib は起動時に自動読込・自動登録済のため、
+#    piplite.install や import japanize_noto_sans_jp の記述は不要です
 %config InlineBackend.figure_format = 'svg'
 
-# 2. インポート（フォントとSVG設定が自動適用）
+# 2. インポート
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
-import japanize_noto_sans_jp
 
 # 4. サンプルデータの作成
 np.random.seed(42)
@@ -106,7 +109,6 @@ import seaborn as sns
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-import japanize_noto_sans_jp
 
 # 相関行列のサンプルデータ作成
 np.random.seed(0)
@@ -134,7 +136,6 @@ Excel ワークブックを新規作成し、そのデータを読み込んで�
 import openpyxl
 import pandas as pd
 import matplotlib.pyplot as plt
-import japanize_noto_sans_jp
 
 # 1. Excel ファイルの作成 (openpyxl)
 wb = openpyxl.Workbook()

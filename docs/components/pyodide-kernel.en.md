@@ -24,7 +24,7 @@ Without any external network access, users can perform tasks ranging from data s
 
 ## 1. Available Library Ecosystem
 
-In this environment, users can select and persist package preload configurations via the Electron menu bar (`Libraries`). Packages enabled for preloading (e.g., `japanize-noto-sans-jp`, `matplotlib`, `openpyxl`) are automatically imported at kernel startup, allowing direct `import` statements without calling `piplite.install()` in notebook cells.
+In this environment, users can select and persist package preload configurations via the application menu bar (`Libraries`). Packages enabled for preloading (e.g., `japanize-noto-sans-jp`, `matplotlib`, `openpyxl`) are automatically loaded at kernel startup without calling `piplite.install()` in notebook cells. Furthermore, when `japanize-noto-sans-jp` is preloaded and `matplotlib` is available, `preload-extension` automatically runs `import japanize_noto_sans_jp` and sets `axes.unicode_minus = False` during kernel startup, enabling Japanese plot rendering without manual `import` statements.
 
 Additional non-preloaded libraries can be loaded on-demand using `piplite.install()`.
 
@@ -67,7 +67,7 @@ graph TD
 > **Japanese Rendering and SVG Vector Architecture**:
 > - Default Pyodide runtimes contain only Latin fonts, rendering CJK characters as empty rectangles (tofu □).
 > - The included **`japanize-noto-sans-jp`** wheel features Google Fonts **Noto Sans JP** subsetted to JIS Level 1 + common kanji (~3,500 glyphs) in a **760 KB ultra-lightweight wheel**.
-> - Importing it sets `svg.fonttype = 'none'`, delegating text glyph rendering to the **Electron browser's native vector font renderer**. This ensures crisp, scaleable vector charts on Retina / 4K displays.
+> - On preload, `japanize_noto_sans_jp` is automatically imported and sets `svg.fonttype = 'none'` and `axes.unicode_minus = False`, delegating text glyph rendering to the **WebView2 / browser native vector font renderer**. This ensures crisp, scalable vector charts on Retina / 4K displays.
 
 ### 📑 Office Document Processing (Excel, Word, PowerPoint, PDF)
 | Package Name | Loading Method | Capabilities / Purpose | Typical Usage |
@@ -94,27 +94,25 @@ graph TD
 
 ### Example 1: Data Analysis & Plotting (Noto Sans JP + Native SVG Rendering)
 ```python
-# 1. Install lightweight font package offline
-import piplite
-await piplite.install(['japanize-noto-sans-jp'])
+# Under default preload settings, japanize-noto-sans-jp and matplotlib are auto-loaded
+# and Japanese font registration runs automatically at kernel startup.
 
-# 2. Configure figure format to vector SVG
+# 1. Configure figure format to vector SVG
 %config InlineBackend.figure_format = 'svg'
 
-# 3. Import libraries (import japanize_noto_sans_jp applies font configuration automatically)
+# 2. Import libraries
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
-import japanize_noto_sans_jp
 
-# 4. Generate sample data
+# 3. Generate sample data
 np.random.seed(42)
 df = pd.DataFrame({
     'Month': [f'{i}M' for i in range(1, 13)],
     'Sales': np.random.randint(100, 300, size=12)
 })
 
-# 5. Render plot
+# 4. Render plot
 plt.figure(figsize=(8, 4))
 plt.bar(df['Month'], df['Sales'], color='steelblue')
 plt.title('Monthly Sales Trend')
@@ -154,9 +152,11 @@ print("Saved sample_sales.xlsx")
    - Contains Pyodide `314.0.5` runtime, Wasm binaries, standard library, and Pure Python wheels locally.
    - Zero network requests to CDNs (jsdelivr, PyPI, etc.).
 2. **Internal HTTP Delivery (`http://127.0.0.1:<port>`)**
-   - Served via Node.js internal server.
+   - Served via the Rust (`tiny_http`) internal HTTP server (`src-tauri/src/server.rs`).
    - Headers `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` enable high-performance `SharedArrayBuffer`.
 3. **Full MIME Type Support**
    - Correctly serves `.wasm` (`application/wasm`), `.whl` (`application/x-wheel+zip`), and `.mjs` (`application/javascript`).
+4. **Automatic Japanese Font Registration (`packages/preload-extension`)**
+   - Inside `_sandbox_auto_preload()` at kernel startup, after `piplite.install` completes, `importlib.invalidate_caches()` is called. When `japanize-noto-sans-jp` is in the installed package list and `matplotlib` is importable, `import japanize_noto_sans_jp` and `matplotlib.rcParams["axes.unicode_minus"] = False` are executed automatically inside a `try/except` guard so kernel startup never fails.
 
 > For detailed package inventories and license references, see [Bundled Python Packages Reference](../references/bundled-packages.md).
