@@ -3,6 +3,7 @@ use crate::config::DEFAULT_PRELOAD_PACKAGES;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::error::Error;
+use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -355,9 +356,40 @@ fn show_error(app: &AppHandle, message: &str) {
         .show(|_| {});
 }
 
-fn open_with_xdg(app: &AppHandle, path: &Path, missing_message: &str) {
+fn open_command_for_os(target_os: &str, path: &Path) -> (&'static str, Vec<OsString>) {
+    match target_os {
+        "windows" => {
+            let normalized = path.to_string_lossy().replace('/', "\\");
+            ("explorer", vec![OsString::from(normalized)])
+        }
+        "macos" => ("open", vec![path.as_os_str().to_os_string()]),
+        _ => ("xdg-open", vec![path.as_os_str().to_os_string()]),
+    }
+}
+
+fn spawn_open(path: &Path) -> std::io::Result<()> {
+    let (program, args) = open_command_for_os(std::env::consts::OS, path);
+    // Spawn only — never wait/check exit code (Windows explorer.exe returns 1 on success).
+    let _child = Command::new(program).args(args).spawn()?;
+    Ok(())
+}
+
+fn open_directory(app: &AppHandle, path: &Path) {
+    if let Err(e) = fs::create_dir_all(path) {
+        crate::log_error!("failed to create directory '{}': {e}", path.display());
+        show_error(app, &format!("ディレクトリを作成できませんでした: {e}"));
+        return;
+    }
+    if let Err(e) = spawn_open(path) {
+        crate::log_error!("failed to open directory '{}': {e}", path.display());
+        show_error(app, &format!("パスを開けませんでした: {e}"));
+    }
+}
+
+fn open_file(app: &AppHandle, path: &Path, missing_message: &str) {
     if path.exists() {
-        if let Err(e) = Command::new("xdg-open").arg(path).spawn() {
+        if let Err(e) = spawn_open(path) {
+            crate::log_error!("failed to open file '{}': {e}", path.display());
             show_error(app, &format!("パスを開けませんでした: {e}"));
         }
     } else {
@@ -375,11 +407,11 @@ fn rebuild_menu_and_prompt_reload(app: &AppHandle, state: &BridgeState, message:
     match build_menu(app, state) {
         Ok(menu) => {
             if let Err(e) = app.set_menu(menu) {
-                eprintln!("failed to set updated menu: {e}");
+                crate::log_error!("failed to set updated menu: {e}");
             }
         }
         Err(e) => {
-            eprintln!("failed to rebuild menu: {e}");
+            crate::log_error!("failed to rebuild menu: {e}");
         }
     }
 
@@ -404,25 +436,22 @@ pub fn handle_menu_event(app: &AppHandle, id: &str) {
 
     match id {
         "open-notebooks-folder" | "settings-open-notebooks" => {
-            let msg = format!("ディレクトリが存在しません: {}", state.notebooks_dir.display());
-            open_with_xdg(app, &state.notebooks_dir, &msg);
+            open_directory(app, &state.notebooks_dir);
         }
         "open-data-dir" => {
-            let msg = format!("ディレクトリが存在しません: {}", state.data_dir.display());
-            open_with_xdg(app, &state.data_dir, &msg);
+            open_directory(app, &state.data_dir);
         }
         "open-overrides" => {
             let path = state.data_dir.join("settings").join("overrides.json");
-            open_with_xdg(app, &path, "設定ファイルが見つかりません。");
+            open_file(app, &path, "設定ファイルが見つかりません。");
         }
         "open-settings-dir" => {
             let path = state.data_dir.join("settings");
-            let msg = format!("設定フォルダが存在しません: {}", path.display());
-            open_with_xdg(app, &path, &msg);
+            open_directory(app, &path);
         }
         "open-log-file" => {
             let path = state.data_dir.join("logs").join("app.log");
-            open_with_xdg(
+            open_file(
                 app,
                 &path,
                 "ログファイルがまだ作成されていないか、存在しません。",
@@ -430,8 +459,7 @@ pub fn handle_menu_event(app: &AppHandle, id: &str) {
         }
         "open-log-dir" => {
             let path = state.data_dir.join("logs");
-            let msg = format!("ログフォルダが存在しません: {}", path.display());
-            open_with_xdg(app, &path, &msg);
+            open_directory(app, &path);
         }
         "import" => {
             bridge::do_import(app, &state);
@@ -543,5 +571,32 @@ pub fn handle_menu_event(app: &AppHandle, id: &str) {
             );
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_command_for_windows_normalizes_slashes() {
+        let (prog, args) = open_command_for_os("windows", Path::new("C:/Users/u/notebooks"));
+        assert_eq!(prog, "explorer");
+        assert_eq!(args, vec![OsString::from(r"C:\Users\u\notebooks")]);
+
+        let (prog2, args2) = open_command_for_os("windows", Path::new(r"C:\Users\u\notebooks"));
+        assert_eq!(prog2, "explorer");
+        assert_eq!(args2, vec![OsString::from(r"C:\Users\u\notebooks")]);
+    }
+
+    #[test]
+    fn open_command_for_linux_and_macos() {
+        let (prog_linux, args_linux) = open_command_for_os("linux", Path::new("/tmp/nb"));
+        assert_eq!(prog_linux, "xdg-open");
+        assert_eq!(args_linux, vec![OsString::from("/tmp/nb")]);
+
+        let (prog_macos, args_macos) = open_command_for_os("macos", Path::new("/tmp/nb"));
+        assert_eq!(prog_macos, "open");
+        assert_eq!(args_macos, vec![OsString::from("/tmp/nb")]);
     }
 }

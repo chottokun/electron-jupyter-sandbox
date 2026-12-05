@@ -241,7 +241,7 @@ pub fn do_import(app: &AppHandle, state: &BridgeState) {
 
             tauri::async_runtime::spawn_blocking(move || {
                 if let Err(e) = fs::create_dir_all(&notebooks_dir) {
-                    eprintln!("failed to create notebooks_dir: {e}");
+                    crate::log_error!("failed to create notebooks_dir: {e}");
                     return;
                 }
 
@@ -286,7 +286,7 @@ pub fn do_import(app: &AppHandle, state: &BridgeState) {
 
                     if !same_path(&src_path, &dest_path) {
                         if let Err(e) = fs::copy(&src_path, &dest_path) {
-                            eprintln!(
+                            crate::log_error!(
                                 "failed to copy '{}' to '{}': {e}",
                                 src_path.display(),
                                 dest_path.display()

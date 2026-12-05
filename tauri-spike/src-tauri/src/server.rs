@@ -74,7 +74,7 @@ fn handle_connection(request: Request, state: &ServerState) {
         handle_static(request, state, path)
     };
 
-    println!("{method} {path} -> {status}");
+    crate::log_info!("{method} {path} -> {status}");
 }
 
 fn add_static_headers<R: std::io::Read>(mut resp: Response<R>, port: u16) -> Response<R> {

@@ -1,6 +1,9 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod bridge;
 mod config;
 mod contents;
+mod log;
 mod menu;
 mod server;
 
@@ -10,11 +13,13 @@ use tauri::Manager;
 
 fn main() {
     let paths = config::RuntimePaths::resolve().expect("failed to resolve paths");
+    log::init(&paths.data_dir);
+    log_stderr_info!("resolved jupyterlite_dir: {}", paths.jupyterlite_dir.display());
     let app_cfg = config::load_config(&paths);
 
     if std::env::var("EJS_SERVER_ONLY").as_deref() == Ok("1") {
         let (port, handle) = server::start(paths, app_cfg).expect("failed to start HTTP server");
-        println!("EJS_SERVER_URL=http://127.0.0.1:{port}");
+        log_info!("EJS_SERVER_URL=http://127.0.0.1:{port}");
         handle.join().expect("server thread panicked");
         return;
     }
@@ -45,7 +50,7 @@ fn main() {
             let (port, _handle) = server::start(paths, app_cfg)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
             let url = format!("http://127.0.0.1:{port}/lab/index.html");
-            println!("EJS_SERVER_URL=http://127.0.0.1:{port}");
+            log_info!("EJS_SERVER_URL=http://127.0.0.1:{port}");
 
             let parsed = tauri::Url::parse(&url)?;
             tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::External(parsed))

@@ -179,7 +179,6 @@ fn resolve_jupyterlite_dir() -> Result<PathBuf, String> {
         ));
     }
 
-    eprintln!("resolved jupyterlite_dir: {}", dir.display());
     Ok(dir)
 }
 
