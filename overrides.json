@@ -1,0 +1,10 @@
+{
+  "@jupyterlab/notebook-extension:tracker": {
+    "windowingMode": "contentVisibility",
+    "maxNumberOutputs": 20,
+    "showMinimap": false
+  },
+  "@jupyterlab/filebrowser-extension:browser": {
+    "maxAutoOpenSizeMB": 20
+  }
+}
