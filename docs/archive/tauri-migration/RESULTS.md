@@ -370,3 +370,62 @@ Design: [PHASE6_DESIGN.md](PHASE6_DESIGN.md).
      - **CONFIGURABLE-side test viewpoints** (for future verification when/if implemented):
        - `pyfetch` to an external URL succeeds.
        - `piplite` can install an external package.
+
+---
+
+## Production Migration to Tauri (feat/tauri-migration, 2026-12-05)
+
+### Summary
+The Tauri 2 shell prototyped on spike/tauri-shell was promoted to the production shell on branch feat/tauri-migration (base: main at cfa458d). The Electron shell was removed. Its final state is preserved by the tag legacy/electron-v2.1.0 at cfa458d together with the full git history, so the Electron version remains recoverable.
+
+### What changed
+- Layout: src-tauri/ at the repository root. The two-stage asset build is unchanged (npm run build = build:ext + build:jupyter; no beforeBuildCommand); Tauri consumes the staged JupyterLite output. Development: npm run dev (tauri dev). Server-only mode: EJS_SERVER_ONLY=1 via cargo run.
+- Identity: productName JupyterSandbox, Cargo package jupyter-sandbox, identifier io.github.chottokun.jupyter-sandbox, default data folder JupyterSandbox under Documents. The spike-era name ejs-tauri-spike is retired. A legacy compatibility chain promotes spike bootstrap settings and spike/Electron config.json dataDir redirects, and performs a one-time non-destructive copy migration (notebooks/ and config.json only, create_new, never overwrite) from spike and Electron data locations.
+- Electron assets deleted: the Electron main process code, electron-builder configuration, and the Node tests for the deleted code. Kept: tests/prompt.test.js, tests/jupyterlite-integrity.test.js, tests/test_wheels.py.
+- Parity completions against the Electron shell: Contents API copy_from implemented (the JupyterLab duplicate action); the server re-reads config dynamically per request (library preset switching parity).
+- Beginner sample notebooks, seeded on first launch only when absent and never overwritten, embedded from src-tauri/templates/notebooks/: welcome.ipynb (Japanese production version), 01_basic_python.ipynb, 02_japanese_graph.ipynb (also demonstrates automatic Japanese font registration), 03_pandas_and_csv.ipynb, 04_file_read_write.ipynb. All samples run offline on preloaded packages only. DEFAULT_PRELOAD_PACKAGES was raised from 3 to 5 (adding pandas and numpy) so the pandas sample runs without an install step.
+- JupyterLab output defaults baked into the build through overrides.json (schema-validated by jupyter lite check during the build): @jupyterlab/notebook-extension:tracker maxNumberOutputs 50 -> 20; @jupyterlab/filebrowser-extension:browser maxAutoOpenSizeMB 50 -> 20.
+- CI: ci.yml restructured into security-audit, unit-and-integrity, and e2e-tauri-server jobs. tauri-windows.yml formalized (push and PR to main with path filters, plus workflow_dispatch; portable assembly extracted to scripts/package_windows_portable.ps1). release.yml build steps swapped to Tauri. release-please extra-files cover src-tauri/Cargo.toml and tauri.conf.json.
+- Versions: Cargo.toml and tauri.conf.json aligned to 2.1.0 in this PR (the release-please manifest is not hand-edited). Proposal: merge with a BREAKING CHANGE footer so release-please proposes 3.0.0. The final call rests with the owner.
+
+### Verification (Linux analog: standalone portable layout, WebKitGTK)
+- cargo test: 38 passed, 0 failed. npm run test:js: 5 passed. tests/test_wheels.py: 33 passed. npm audit --audit-level=high: clean.
+- Contents API regression suite: 22/22 PASS, including copy_from (same-directory -Copy naming, -Copy2 collision, missing source 404, path traversal rejected, subdirectory copy, self-recursion 400), checkpoints, rename, delete.
+- WebKit E2E (tests/e2e/e2e_webkit.py): ALL SUCCESS — preload imports without piplite.install, MEMFS to host sync, AI copy button, disk persistence.
+- Japanese font auto-registration (tests/e2e/check_font_auto.py): ALL PASS — Noto Sans JP selected, unicode_minus off, bundled font used, no glyph warnings.
+- Network blocking (tests/e2e/check_network_block.py): ALL PASS — CSP connect-src local-only, external fetch refused, pyfetch returns no data.
+- Sample notebooks: all five opened in JupyterLab and Run All — ALL PASS with the expected outputs; sample_sales.csv and sample_memo.txt synced to the host notebooks folder.
+
+### Regression found during migration verification (fixed in 8ced153)
+The Phase 5 preload-extension change that imports japanize-noto-sans-jp after piplite.install (automatic Japanese font registration) lived on the spike branch outside tauri-spike/ and was never part of main, so the first migration build silently lost it (check_font_auto failed: DejaVu fallback, glyph warnings). The block was restored byte-identically and check_font_auto passes again. The full spike-vs-main diff outside tauri-spike/ was three files; this was the only behavioral one. Lesson: cross-branch changes outside the spike directory must be diffed explicitly at migration time.
+
+### Large-output stress test (owner-requested; not a merge blocker)
+Method: Playwright WebKit against the standalone server build (WebKitGTK analog of the Linux shell). Notebooks were executed with Run All. Completion means the final marker output is present in the DOM and the execution prompts have settled. Responsiveness was probed with a JS evaluate every 5 s (8 s timeout). Windows/WebView2 may behave better; a real-machine check remains a future owner test.
+
+| Case | Content | Budget | Result |
+| --- | --- | --- | --- |
+| mid_text | one cell printing 3,000 lines (about 290 KB of stream text) + marker cell | 240 s | Not finished: both cells still running at 240 s; page responsive in 48/48 probes; no crash |
+| mid_figs | 10 matplotlib figures in one cell + marker cell | 240 s | Finished in about 15 s |
+| mid_table | 20,000 x 6 DataFrame, full HTML display of head(1000) + marker cell | 240 s | Finished in about 15 s |
+| stress_text | one cell printing 30,000 lines (about 2.9 MB of stream text) + marker cell | 600 s | Not finished: cells still running at 600 s; page responsive in 112/112 probes; no crash |
+
+Conclusions, split into the three requested categories:
+- Inherited weakness (not shell-specific): a single cell flooding stdout with thousands of stream messages stalls the execution pipeline for minutes. The cost sits in the JupyterLab frontend plus Pyodide kernel stream path (per-message append and re-render of one growing output). The Electron build used the same frontend and kernel, so the weakness is inherited, not introduced by the migration. The page does not freeze or crash — the main thread stayed responsive in every probe — but the notebook is effectively unusable until the flood drains.
+- Shell difference: none observed. No crash or freeze attributable to the Tauri/WebKitGTK shell; figures and a large HTML table complete in seconds.
+- Mitigated by defaults: partially. The baked-in overrides cap the number of rendered output items per cell (maxNumberOutputs 20) and oversized file auto-open (20 MB), which protect the many-outputs case; they cannot cap a single growing stream output, which is one item. Saving a notebook after execution completes persists outputs normally (verified: 10 figure outputs and execution counts written to disk), so a completed heavy notebook reopens through the capped rendering path. The effective mitigation for the flood case is a kernel-side stdout byte cap in the preload extension (truncate with a notice past roughly 512 KiB to 1 MiB per cell): Phase B, recorded below as a follow-up, not part of this PR. User guidance (enable output scrolling, clear outputs) is documented in docs/references/troubleshooting.md.
+
+### Not yet proven
+- Single-instance arbitration on a real desktop (the headless analog cannot exercise it).
+- release.yml end to end: the Tauri-based release flow will first run at the next release.
+
+### Future items (owner priority order, 2026-12-05)
+1. Agent integration lane: an external agent generates a notebook (Contents API write already exists), executes it without a UI, verifies outputs and errors, and hands the user an execution-verified notebook. Missing pieces identified during the spike: a UI-independent execution API, machine-readable result return, session isolation. To be discussed on the same table as item 2.
+2. Two variants (STRICT / CONFIGURABLE) with the LLM integration tiers (STRICT: ai-copy polish; LOCAL: localhost LLM; CONFIGURABLE: external API), and the repository name.
+3. No-rebuild library addition (last priority: it needs user expertise and error handling is hard): wheel files placed in a designated folder under the data directory are installed automatically at kernel start through the preload piplite.install path. Pure-Python or Pyodide-compatible wheels only (wheels with C extensions cannot work); needs user-facing UI and explanation.
+
+Other follow-ups: Phase B stdout byte cap (see the stress test above); runtime merge of a data-directory settings/overrides.json in the server; single-instance arbitration proof on a real desktop.
+
+### Decisions left to the owner
+- Merge of the migration PR.
+- Version: the 3.0.0 proposal above.
+- Repository name (with the two-variant discussion).
