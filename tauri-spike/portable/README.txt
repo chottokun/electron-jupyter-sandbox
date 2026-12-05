@@ -9,6 +9,8 @@
 2. ejs-tauri-spike.exe をダブルクリックで起動する
    - exe と同じフォルダにある jupyterlite フォルダは消したり
      移動したりしないでください（アプリ本体の一部です）
+   - exe と同じフォルダにある portable.marker をそのまま残しておくと、
+     ポータブルモードとして動作します
 
 動作環境
 --------
@@ -19,11 +21,24 @@
 
 データの保存場所
 ----------------
-ノートブックや設定は exe のフォルダではなく、次に保存されます:
-  %LOCALAPPDATA%\ejs-tauri-spike\data
-  - notebooks\ にノートブックが入ります
-  - logs\app.log にログが出力されます（5MB ごとにローテーションし、app.log.1〜.3 の最大 3 世代を保持します。不具合報告時はこちらをご確認ください）
-  - 環境変数 EJS_DATA_DIR を指定すると保存先を変更できます
+ポータブル版は exe と同じフォルダに portable.marker があるため、
+標準で「ポータブルモード」として動作し、同じフォルダ内の .\data に保存されます:
+  .\data
+  - data\notebooks\ にノートブックが入ります
+  - data\logs\app.log にログが出力されます（5MB ごとにローテーションし、app.log.1〜.3 の最大 3 世代を保持します。不具合報告時はこちらをご確認ください）
+  - data\config.json にプリロードパッケージ設定が保存されます
+
+portable.marker と data フォルダの両方を削除すると、通常版と同じ標準の保存先:
+  ドキュメント\ejs-tauri-spike
+が使われます（初回起動時、旧保存先 %LOCALAPPDATA%\ejs-tauri-spike\data に
+ノートブックや config.json がある場合は上書きせず自動コピーで移行します）。
+
+保存先の変更方法と優先順位（上が優先）:
+  1. 環境変数 EJS_DATA_DIR
+  2. %APPDATA%\ejs-tauri-spike\settings.json の "dataDir"
+     （メニュー「設定 → データ保存先フォルダを変更...」からも設定できます）
+  3. ポータブルモード（exe と同じフォルダの portable.marker または data\）
+  4. ドキュメント\ejs-tauri-spike（標準の保存先）
 
 ネットワーク遮断の確認方法（任意）
 ----------------------------------
@@ -43,10 +58,27 @@
    → 何も開かず、画面が外部へ遷移しなければOKです
      （アプリ側で外部への遷移を禁止しています）。
 
+WebGPU 利用可否の確認方法（任意）
+---------------------------------
+Windows / WebView2 環境で WebGPU が利用できるかを確認する場合は、
+ノートブックで次のセルを実行してください:
+
+  from js import navigator
+  gpu = getattr(navigator, "gpu", None)
+  print("WebGPU object:", gpu is not None)
+  if gpu is not None:
+      adapter = await gpu.requestAdapter()
+      print("adapter available:", adapter is not None)
+
+→ WebGPU object が False、または adapter available が False の場合、
+  その環境では WebGPU は利用できません（これは Windows / WebView2 の
+  環境確認用であり、アプリ動作の合否判定ではありません）。
+
 アンインストール
 ----------------
-展開したフォルダを削除するだけです。
-データも消す場合は上の保存場所も削除してください。
+展開したフォルダを削除するだけです（ポータブルモードの data\ フォルダも
+一緒に削除されます）。カスタムの保存先を指定していた場合はそちらも
+必要に応じて削除してください。
 
 注意
 ----

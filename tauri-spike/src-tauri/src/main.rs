@@ -14,6 +14,27 @@ use tauri::Manager;
 fn main() {
     let paths = config::RuntimePaths::resolve().expect("failed to resolve paths");
     log::init(&paths.data_dir);
+    log_stderr_info!(
+        "resolved data_dir: {} (source: {})",
+        paths.data_dir.display(),
+        paths.data_dir_source.as_str()
+    );
+    for warn in &paths.startup_warnings {
+        log_error!("startup config warning: {warn}");
+    }
+    if let Some(ref report) = paths.migration_report {
+        log_stderr_info!(
+            "migrated legacy data from '{}' to '{}': copied={}, skipped_existing={}, errors={}",
+            report.source_dir.display(),
+            report.target_dir.display(),
+            report.copied_files,
+            report.skipped_existing,
+            report.errors.len()
+        );
+        for err in &report.errors {
+            log_error!("migration error: {err}");
+        }
+    }
     log_stderr_info!("resolved jupyterlite_dir: {}", paths.jupyterlite_dir.display());
     let app_cfg = config::load_config(&paths);
 

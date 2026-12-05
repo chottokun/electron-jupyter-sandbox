@@ -100,17 +100,6 @@ fn update_config_preload_packages(config_path: &Path, packages: &[String]) -> st
     write_config_json(config_path, &val)
 }
 
-fn update_config_data_dir(config_path: &Path, new_dir: &Path) -> std::io::Result<()> {
-    let mut val = read_config_json(config_path);
-    if let Some(obj) = val.as_object_mut() {
-        obj.insert(
-            "dataDir".to_string(),
-            Value::String(new_dir.to_string_lossy().into_owned()),
-        );
-    }
-    write_config_json(config_path, &val)
-}
-
 pub fn build_menu(app: &AppHandle, state: &BridgeState) -> Result<Menu<Wry>, Box<dyn Error>> {
     let enabled_pkgs: HashSet<String> = read_preload_packages(&state.config_path)
         .into_iter()
@@ -478,7 +467,6 @@ pub fn handle_menu_event(app: &AppHandle, id: &str) {
         }
         "change-data-dir" => {
             let app_handle = app.clone();
-            let config_path = state.config_path.clone();
             app.dialog()
                 .file()
                 .set_title("新しいデータ保存先フォルダを選択")
@@ -489,16 +477,23 @@ pub fn handle_menu_event(app: &AppHandle, id: &str) {
                     let Ok(path) = fp.into_path() else {
                         return;
                     };
-                    if let Err(e) = update_config_data_dir(&config_path, &path) {
+                    if let Err(e) = crate::config::save_bootstrap_data_dir(&path) {
                         show_error(&app_handle, &format!("設定の保存に失敗しました: {e}"));
                         return;
                     }
+
+                    let env_override_note =
+                        if std::env::var_os("EJS_DATA_DIR").is_some_and(|v| !v.is_empty()) {
+                            "\n\n※ 現在、環境変数 EJS_DATA_DIR が設定されているため、環境変数が削除されるまでそちらが優先されます。"
+                        } else {
+                            ""
+                        };
 
                     let app_for_restart = app_handle.clone();
                     app_handle
                         .dialog()
                         .message(format!(
-                            "データ保存先フォルダを変更しました:\n{}\n\n変更を反映するにはアプリケーションの再起動が必要です。",
+                            "データ保存先フォルダを変更しました:\n{}\n\n変更を反映するにはアプリケーションの再起動が必要です。{env_override_note}",
                             path.display()
                         ))
                         .title("データ保存先の変更")

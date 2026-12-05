@@ -12,9 +12,9 @@ jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -23,7 +23,7 @@ jobs:
         run: npm ci
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
 
       - name: Build extensions and JupyterLite
         run: npm run build
@@ -41,7 +41,7 @@ jobs:
         run: npx -y @tauri-apps/cli@2 build --bundles nsis
 
       - name: Upload Windows installer
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ejs-tauri-windows
           path: |
@@ -67,12 +67,14 @@ jobs:
             Copy-Item -Recurse '../jupyterlite' "$stage/jupyterlite"
           }
           Copy-Item 'portable/README.txt' "$stage/README.txt"
+          Copy-Item 'portable/portable.marker' "$stage/portable.marker"
+          if (!(Test-Path "$stage/portable.marker")) { throw 'portable stage missing portable.marker' }
           if (!(Test-Path "$stage/jupyterlite/lab/index.html")) { throw 'portable stage missing jupyterlite/lab/index.html' }
           if (!(Test-Path "$stage/jupyterlite/jupyter-lite.json")) { throw 'portable stage missing jupyterlite/jupyter-lite.json' }
           Get-ChildItem $stage | Select-Object Name, Length
 
       - name: Upload Windows portable package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ejs-tauri-windows-portable
           path: tauri-spike/portable-stage/*

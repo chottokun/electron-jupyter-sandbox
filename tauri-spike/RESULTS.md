@@ -335,3 +335,38 @@ server-only analog). Result: ALL PASS.
   is code-reviewed only here. The portable README gained a
   "network isolation check" section so the Windows retest can confirm
   it (pyfetch exception + external links do not navigate away).
+
+## Phase 6 — Documents default data dir, bootstrap config, portable mode, legacy migration
+
+Design: [PHASE6_DESIGN.md](PHASE6_DESIGN.md).
+
+1. **Design & Implementation Summary**:
+   - Added `dirs = "6"` to `src-tauri/Cargo.toml`.
+   - `config.rs`: Implemented 4-tier (+ legacy one-time redirect) data directory resolution priority: `EJS_DATA_DIR` (`EnvVar`) > `<config_dir>/ejs-tauri-spike/settings.json` `dataDir` (`BootstrapSettings`) > exe-adjacent `portable.marker` or `data/` directory (`Portable`) > legacy `<legacy_default>/config.json` `dataDir` one-time redirect with best-effort promotion into `settings.json` (`LegacyConfigRedirect`) > `<document_dir>/ejs-tauri-spike` with fallback chain to `~/Documents/ejs-tauri-spike` and `legacy_default_data_dir()` (`DocumentsDefault`).
+   - Added `DataDirSource`, `MigrationReport`, `BootstrapSettings`, `save_bootstrap_data_dir()`, and extended `RuntimePaths` with `data_dir_source`, `migration_report`, and `startup_warnings`.
+   - Updated `menu.rs` `change-data-dir` to persist via `config::save_bootstrap_data_dir()` (removing `update_config_data_dir()`), and append an `EJS_DATA_DIR` precedence note when `EJS_DATA_DIR` is set.
+   - Exe-adjacent portable mode (`portable/portable.marker` shipped in portable ZIP only, anchored to `current_exe().parent()` rather than CWD for hijack-safety, strict `is_file()` / `is_dir()` checks).
+   - Non-destructive one-time legacy migration (`DocumentsDefault` when target is fresh and `legacy_default` has migratable files): recursively copies `notebooks/` + `config.json` using `OpenOptions::create_new(true)` (never moves, never overwrites, skips symlinks, excludes `logs/`, non-fatal error collection).
+   - `main.rs`: Logs resolved `data_dir` + `data_dir_source`, `startup_warnings`, and `MigrationReport` summary/errors immediately after `log::init(&paths.data_dir)`.
+2. **Unit Tests (`cargo test`)**:
+   - Result: `26 passed; 0 failed` (22 new tests in `config.rs`, 2 in `menu.rs`, 2 in `log.rs`).
+   - Coverage: priority matrix (`resolve_data_dir_from_inputs`), portable detection (`detect_portable_data_dir`), bootstrap settings parsing/error handling (`parse_bootstrap_data_dir`, `read_bootstrap_data_dir`), freshness & non-destructive migration/no-overwrite/symlink-skip (`is_fresh_data_dir`, `migrate_legacy_data_dir`, `copy_file_no_overwrite`), plus existing `log.rs` and `menu.rs` tests.
+3. **Linux Analog Verification**:
+   - Documents default + legacy migration (fresh HOME, old location seeded with notebooks/old.ipynb, config.json, logs/app.log): log shows resolved data_dir ~/Documents/ejs-tauri-spike (source: default:documents) and migration copied=2, skipped_existing=0, errors=0; old.ipynb + config.json at the new location, welcome.ipynb seeded, old logs content NOT copied, old location left intact, logs/app.log created at the new location.
+   - Bootstrap settings.json override: ~/.config/ejs-tauri-spike/settings.json with dataDir -> resolved data_dir <custom> (source: bootstrap:settings.json), data created at the custom path. EJS_DATA_DIR precedence exercised by the regression run (source: env:EJS_DATA_DIR).
+   - Portable analog: exe beside portable.marker + jupyterlite/ -> resolved data_dir <exe_dir>/data (source: portable); notebooks created exe-adjacent; Documents default not used.
+   - Existing regression suite against the live server (5-package preset seeded in config.json, as in earlier phases): scripts/e2e_webkit.py ALL SUCCESS (preload imports without piplite.install, MEMFS to host sync, AI copy button, host-drive disk persistence); scripts/check_font_auto.py ALL PASS; scripts/check_network_block.py ALL PASS. Driver checks total 14/14 PASS.
+4. **Windows CI & Manual Retest Checklist**:
+   - Workflow run ID: TBD
+   - Artifact verification (`portable.marker` present in `ejs-tauri-windows-portable`): TBD
+   - Manual Windows checks:
+     - [ ] Portable ZIP creates `.\data` next to `ejs-tauri-spike.exe` (`source: portable`)
+     - [ ] NSIS installer uses `Documents\ejs-tauri-spike` and migrates from `%LOCALAPPDATA%\ejs-tauri-spike\data` on first run (excluding `logs/`)
+     - [ ] Menu `設定 → データ保存先フォルダを変更...` persists to `%APPDATA%\ejs-tauri-spike\settings.json` and takes effect on restart
+5. **Future Items (Not Implemented)**:
+   - Two-variant policy concept (matching the existing `policy.json` configurable concept; **not implemented**):
+     - **STRICT variant**: current behavior — no external network access allowed.
+     - **CONFIGURABLE variant**: external network access allowed.
+     - **CONFIGURABLE-side test viewpoints** (for future verification when/if implemented):
+       - `pyfetch` to an external URL succeeds.
+       - `piplite` can install an external package.
